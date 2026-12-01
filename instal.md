@@ -1,6 +1,6 @@
 # Instalación de SIGIS
 
-Guía para probar en otra máquina la cadena mínima: PostgreSQL con PostGIS (base `mapa`), la API Python y la app Flutter con el SDK de Mapbox.
+Guía para probar en otra máquina la cadena mínima. El repo tiene dos partes: `cliente/` (app Flutter con Mapbox) y `servidor/` (API FastAPI más el esquema de PostgreSQL/PostGIS, base `mapa`). La app se conecta al servidor por HTTP y no abre la base.
 
 Probado en Ubuntu 24.04 con PostgreSQL 16, PostGIS 3.4, Python 3.12 y Flutter 3.47 (Dart 3.13).
 
@@ -43,17 +43,19 @@ Creá la base y preparala. El script activa PostGIS, crea el rol local `sigis` c
 
 ```bash
 sudo -u postgres psql -c "CREATE DATABASE mapa;"
-sudo -u postgres psql -d mapa -f sql/001_postgis.sql
+sudo -u postgres psql -d mapa -f servidor/sql/001_postgis.sql
 ```
 
 `CREATE DATABASE` falla si `mapa` ya existe. En ese caso seguí con el segundo comando.
 
 El usuario de Linux no es un rol de PostgreSQL. La API entra con `sigis`, no con tu usuario del sistema.
 
-## 3. API
+## 3. Servidor (API FastAPI)
+
+El servidor vive en `servidor/`. Ahí está la API, el `.env` y el esquema SQL. El cliente no entra a la base.
 
 ```bash
-cd backend
+cd servidor
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -77,9 +79,11 @@ Dejá esa terminal abierta. En otra:
 curl http://127.0.0.1:8000/salud
 ```
 
-Tiene que devolver `"ok": true`, la versión de PostGIS y un punto con latitud y longitud. El punto de prueba está en `-34.9055, -56.1913`. Para usar otro lugar, cambialo en `sql/001_postgis.sql` y volvé a ejecutar el script.
+Tiene que devolver `"ok": true`, la versión de PostGIS y un punto con latitud y longitud. El punto de prueba está en `-34.9055, -56.1913`. Para usar otro lugar, cambialo en `servidor/sql/001_postgis.sql` y volvé a ejecutar el script.
 
-## 4. App Flutter
+## 4. Cliente (app Flutter)
+
+La app vive en `cliente/`. Se conecta al servidor por `API_BASE`.
 
 Instalá Flutter stable si todavía no está, y dejalo en el `PATH`. Comprobación:
 
@@ -97,7 +101,7 @@ source ~/.bashrc
 En otra terminal, desde la raíz del proyecto:
 
 ```bash
-cd mobile
+cd cliente
 flutter pub get
 flutter run -d chrome \
   --dart-define=API_BASE=http://127.0.0.1:8000 \
@@ -119,8 +123,8 @@ flutter run \
 | Qué ves | Qué hacer |
 | --- | --- |
 | `role "..." does not exist` al usar `psql` sin `-U` | Entrá con `sudo -u postgres psql`. El usuario de Linux no existe en PostgreSQL. |
-| `/salud` dice `password authentication failed for user "sigis"` | No se corrió `sql/001_postgis.sql`, o `backend/.env` no coincide con el rol. |
-| `/salud` dice que falta PostGIS o la tabla `puntos` | Volvé a ejecutar `sudo -u postgres psql -d mapa -f sql/001_postgis.sql`. |
+| `/salud` dice `password authentication failed for user "sigis"` | No se corrió `servidor/sql/001_postgis.sql`, o `servidor/.env` no coincide con el rol. |
+| `/salud` dice que falta PostGIS o la tabla `puntos` | Volvé a ejecutar `sudo -u postgres psql -d mapa -f servidor/sql/001_postgis.sql`. |
 | La app dice que no llega a la API | La API tiene que estar en el puerto 8000. En el emulador Android usá `10.0.2.2`, no `127.0.0.1`. |
 | La conexión está bien y no hay mapa | Falta `ACCESS_TOKEN`, o la app se abrió en el escritorio Linux. Corréla en Chrome, Android o iOS. |
 | `address already in use` en el puerto 8000 | Ya hay una API corriendo. Cerrala o usá otro puerto y el mismo valor en `API_BASE`. |

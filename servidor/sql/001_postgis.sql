@@ -1,6 +1,6 @@
 -- Prepara la base "mapa" para la prueba de conexión.
 -- Ejecutar como superusuario:
---   sudo -u postgres psql -d mapa -f sql/001_postgis.sql
+--   sudo -u postgres psql -d mapa -f servidor/sql/001_postgis.sql
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 

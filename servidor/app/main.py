@@ -44,7 +44,7 @@ def _detalle_postgres(exc: Exception) -> str:
     fatal = next((linea for linea in lineas if "FATAL" in linea), lineas[-1] if lineas else str(exc))
     return (
         "No se pudo conectar a la base mapa. "
-        "Ejecutá sql/001_postgis.sql con el usuario postgres y revisá backend/.env. "
+        "Ejecutá servidor/sql/001_postgis.sql con el usuario postgres y revisá servidor/.env. "
         f"Detalle: {fatal}"
     )
 
@@ -96,7 +96,7 @@ def salud() -> dict:
                 return _paso(
                     "tabla",
                     "PostGIS está activo, pero falta la tabla puntos. "
-                    "Ejecutá sql/001_postgis.sql.",
+                    "Ejecutá servidor/sql/001_postgis.sql.",
                     **info,
                 )
 
