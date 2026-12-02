@@ -1,14 +1,23 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 
-const apiBase = String.fromEnvironment(
-  'API_BASE',
-  defaultValue: 'http://127.0.0.1:8000',
-);
+const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
+
+String resolverApiBase() {
+  if (_apiBaseDefinida.isNotEmpty) {
+    return _apiBaseDefinida;
+  }
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    return 'http://10.0.2.2:8000';
+  }
+  return 'http://127.0.0.1:8000';
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -74,6 +83,39 @@ class Salud {
   }
 }
 
+class Marcas {
+  const Marcas({
+    required this.total,
+    required this.enVista,
+    required this.devueltos,
+    required this.agrupados,
+    required this.recorte,
+    required this.geojson,
+  });
+
+  final int total;
+  final int enVista;
+  final int devueltos;
+  final bool agrupados;
+  final bool recorte;
+  final String geojson;
+
+  factory Marcas.fromJson(Map<String, dynamic> json) {
+    final geojson = json['geojson'];
+    if (geojson is! Map<String, dynamic>) {
+      throw const FormatException('La API no devolvió el GeoJSON de siniestros.');
+    }
+    return Marcas(
+      total: (json['total'] as num?)?.toInt() ?? 0,
+      enVista: (json['en_vista'] as num?)?.toInt() ?? 0,
+      devueltos: (json['devueltos'] as num?)?.toInt() ?? 0,
+      agrupados: json['agrupados'] == true,
+      recorte: json['recorte'] == true,
+      geojson: jsonEncode(geojson),
+    );
+  }
+}
+
 class SigisApp extends StatelessWidget {
   const SigisApp({super.key, this.autocomprobar = true});
 
@@ -106,18 +148,43 @@ class ConexionPage extends StatefulWidget {
 }
 
 class _ConexionPageState extends State<ConexionPage> {
+  static final CameraViewportState _vistaMundo = CameraViewportState(
+    center: Point(coordinates: Position(0, 15)),
+    zoom: 1.1,
+  );
+
+  late final String _apiBase = resolverApiBase();
+
   Salud? _salud;
   String? _errorRed;
   bool _cargando = false;
+  Marcas? _marcas;
+  String? _errorMarcas;
+  bool _cargandoMarcas = false;
+  String? _seleccionTitulo;
+  String? _seleccionDetalle;
   MapboxMap? _mapa;
-  bool _puntoMarcado = false;
+  GeoJsonSource? _fuente;
+  bool _estiloListo = false;
+  bool _capasListas = false;
+  Future<void>? _montaje;
+  int _pedidoMarcas = 0;
+  String? _vistaConsultada;
+  Timer? _reintentoVista;
 
   @override
   void initState() {
     super.initState();
     if (widget.autocomprobar) {
       _comprobar();
+      _cargarSiniestros(mundo: true);
     }
+  }
+
+  @override
+  void dispose() {
+    _reintentoVista?.cancel();
+    super.dispose();
   }
 
   Future<void> _comprobar() async {
@@ -127,20 +194,23 @@ class _ConexionPageState extends State<ConexionPage> {
     });
     try {
       final respuesta = await http
-          .get(Uri.parse('$apiBase/salud'))
+          .get(Uri.parse('$_apiBase/salud'))
           .timeout(const Duration(seconds: 5));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
-      setState(() {
-        _salud = Salud.fromJson(cuerpo);
-        _puntoMarcado = false;
-      });
+      if (!mounted) {
+        return;
+      }
+      setState(() => _salud = Salud.fromJson(cuerpo));
     } catch (error) {
+      if (!mounted) {
+        return;
+      }
       setState(() {
         _salud = null;
-        _errorRed = 'No llegué a $apiBase. ¿Está corriendo la API? $error';
+        _errorRed = 'No llegué a $_apiBase. ¿Está corriendo la API? $error';
       });
     } finally {
       if (mounted) {
@@ -149,79 +219,299 @@ class _ConexionPageState extends State<ConexionPage> {
     }
   }
 
-  Future<void> _marcarPunto() async {
-    final punto = _salud?.punto;
+  Future<void> _cargarSiniestros({bool mundo = false}) async {
+    final pedido = ++_pedidoMarcas;
+    double oeste = -180;
+    double sur = -85;
+    double este = 180;
+    double norte = 85;
+    var zoom = 1.1;
     final mapa = _mapa;
-    if (punto == null || mapa == null || _puntoMarcado) {
+    if (!mundo && mapa != null) {
+      try {
+        final camara = await mapa.getCameraState();
+        final limites = await mapa.coordinateBoundsForCamera(
+          CameraOptions(
+            center: camara.center,
+            padding: camara.padding,
+            zoom: camara.zoom,
+            bearing: camara.bearing,
+            pitch: camara.pitch,
+          ),
+        );
+        zoom = camara.zoom;
+        if (!limites.infiniteBounds) {
+          oeste = limites.southwest.coordinates.lng.toDouble();
+          sur = limites.southwest.coordinates.lat.toDouble();
+          este = limites.northeast.coordinates.lng.toDouble();
+          norte = limites.northeast.coordinates.lat.toDouble();
+        }
+      } catch (error) {
+        if (!mounted || pedido != _pedidoMarcas) {
+          return;
+        }
+        setState(() => _errorMarcas = 'No pude leer la vista del mapa. $error');
+        return;
+      }
+    }
+    final clave =
+        '${oeste.toStringAsFixed(2)},${sur.toStringAsFixed(2)},${este.toStringAsFixed(2)},${norte.toStringAsFixed(2)},${zoom.toStringAsFixed(1)}';
+    if (clave == _vistaConsultada && _marcas != null) {
       return;
     }
-    _puntoMarcado = true;
-    final datos = jsonEncode({
-      'type': 'Feature',
-      'properties': {'nombre': punto.nombre},
-      'geometry': {
-        'type': 'Point',
-        'coordinates': [punto.lng, punto.lat],
-      },
+    if (!mounted || pedido != _pedidoMarcas) {
+      return;
+    }
+    setState(() {
+      _cargandoMarcas = true;
+      _errorMarcas = null;
     });
-    await mapa.addSource(GeoJsonSource(id: 'punto-prueba', data: datos));
+    try {
+      final uri = Uri.parse('$_apiBase/siniestros').replace(
+        queryParameters: {
+          'oeste': oeste.toString(),
+          'sur': sur.toString(),
+          'este': este.toString(),
+          'norte': norte.toString(),
+          'zoom': zoom.toString(),
+        },
+      );
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 20));
+      final cuerpo = jsonDecode(respuesta.body);
+      if (cuerpo is! Map<String, dynamic>) {
+        throw const FormatException('La API no devolvió un objeto JSON.');
+      }
+      if (cuerpo['ok'] != true) {
+        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo leer siniestros.');
+      }
+      final marcas = Marcas.fromJson(cuerpo);
+      if (!mounted || pedido != _pedidoMarcas) {
+        return;
+      }
+      _vistaConsultada = clave;
+      setState(() => _marcas = marcas);
+      await _aplicarMarcas(marcas.geojson);
+    } catch (error) {
+      if (!mounted || pedido != _pedidoMarcas) {
+        return;
+      }
+      setState(() => _errorMarcas = 'No pude marcar los siniestros. $error');
+    } finally {
+      if (mounted && pedido == _pedidoMarcas) {
+        setState(() => _cargandoMarcas = false);
+      }
+    }
+  }
+
+  void _programarVista() {
+    _reintentoVista?.cancel();
+    _reintentoVista = Timer(const Duration(milliseconds: 350), () {
+      _cargarSiniestros();
+    });
+  }
+
+  Future<void> _asegurarCapas() {
+    final mapa = _mapa;
+    if (mapa == null || !_estiloListo) {
+      return Future.value();
+    }
+    return _montaje ??= _montarCapas(mapa);
+  }
+
+  Future<void> _montarCapas(MapboxMap mapa) async {
+    if (_capasListas) {
+      return;
+    }
+    _capasListas = true;
+    final fuente = GeoJsonSource(
+      id: 'siniestros',
+      data: '{"type":"FeatureCollection","features":[]}',
+    );
+    _fuente = fuente;
+    await mapa.addSource(fuente);
     await mapa.addLayer(
       CircleLayer(
-        id: 'punto-prueba-circulo',
-        sourceId: 'punto-prueba',
-        circleRadius: 9,
-        circleColor: 0xFF0F3D3E,
+        id: 'siniestros-grupos',
+        sourceId: 'siniestros',
+        filter: const [
+          '==',
+          ['get', 'agrupado'],
+          true,
+        ],
+        circleColor: 0xFFC2410C,
         circleStrokeWidth: 2,
         circleStrokeColor: 0xFFFFFFFF,
+        circleRadiusExpression: const [
+          'interpolate',
+          ['linear'],
+          ['get', 'cantidad'],
+          1,
+          8,
+          100,
+          14,
+          10000,
+          22,
+          200000,
+          34,
+        ],
       ),
+    );
+    await mapa.addLayer(
+      CircleLayer(
+        id: 'siniestros-puntos',
+        sourceId: 'siniestros',
+        filter: const [
+          '==',
+          ['get', 'agrupado'],
+          false,
+        ],
+        circleRadius: 6,
+        circleStrokeWidth: 1.5,
+        circleStrokeColor: 0xFFFFFFFF,
+        circleColorExpression: const [
+          'case',
+          [
+            '>',
+            ['to-number', ['get', 'fallecidos']],
+            0,
+          ],
+          '#B91C1C',
+          '#0F3D3E',
+        ],
+      ),
+    );
+    await mapa.addLayer(
+      SymbolLayer(
+        id: 'siniestros-cuentas',
+        sourceId: 'siniestros',
+        filter: const [
+          '==',
+          ['get', 'agrupado'],
+          true,
+        ],
+        textFieldExpression: const ['get', 'etiqueta'],
+        textSize: 12,
+        textColor: 0xFFFFFFFF,
+        textHaloColor: 0xFF7C2D12,
+        textHaloWidth: 1,
+        textAllowOverlap: true,
+        textIgnorePlacement: true,
+      ),
+    );
+    mapa.addInteraction(
+      TapInteraction(
+        FeaturesetDescriptor(layerId: 'siniestros-grupos'),
+        (feature, _) => _elegir(feature.properties),
+        radius: 16,
+      ),
+    );
+    mapa.addInteraction(
+      TapInteraction(
+        FeaturesetDescriptor(layerId: 'siniestros-puntos'),
+        (feature, _) => _elegir(feature.properties),
+        radius: 16,
+      ),
+    );
+    mapa.addInteraction(
+      TapInteraction(
+        FeaturesetDescriptor(layerId: 'siniestros-cuentas'),
+        (feature, _) => _elegir(feature.properties),
+        radius: 16,
+      ),
+    );
+  }
+
+  Future<void> _aplicarMarcas(String geojson) async {
+    await _asegurarCapas();
+    await _fuente?.updateGeoJSON(geojson);
+  }
+
+  void _elegir(Map<String, Object?> propiedades) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _seleccionTitulo = propiedades['titulo']?.toString() ?? 'Siniestro';
+      _seleccionDetalle = propiedades['detalle']?.toString() ?? '';
+    });
+  }
+
+  Future<void> _volar(double lng, double lat, double zoom) async {
+    final mapa = _mapa;
+    if (mapa == null) {
+      return;
+    }
+    await mapa.flyTo(
+      CameraOptions(
+        center: Point(coordinates: Position(lng, lat)),
+        zoom: zoom,
+      ),
+      MapAnimationOptions(duration: 1400),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final salud = _salud;
-    final punto = salud?.punto;
     return Scaffold(
       appBar: AppBar(title: const Text('SIGIS')),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-            child: _EstadoConexion(
-              cargando: _cargando,
-              salud: salud,
-              errorRed: _errorRed,
-              onProbar: _comprobar,
-            ),
-          ),
-          Expanded(child: _mapaOAviso(punto)),
-        ],
-      ),
+      body: accessToken.isEmpty ? _sinMapa() : _conMapa(),
     );
   }
 
-  Widget _mapaOAviso(Punto? punto) {
-    if (accessToken.isEmpty) {
-      return const _Aviso(
-        titulo: 'Falta el token de Mapbox',
-        texto:
-            'La API se puede probar igual. Para ver el mapa, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.',
-      );
-    }
-    if (_cargando && _salud == null) {
-      return const Center(child: CircularProgressIndicator());
-    }
-    final centro = punto == null
-        ? Position(-56.1913, -34.9055)
-        : Position(punto.lng, punto.lat);
+  Widget _sinMapa() {
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          child: _tarjeta(),
+        ),
+        const Expanded(
+          child: _Aviso(
+            titulo: 'Falta el token de Mapbox',
+            texto:
+                'La API se puede probar igual. Para ver el mapa mundi, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.',
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _conMapa() {
+    return Stack(
+      children: [
+        Positioned.fill(child: _mapaWidget()),
+        Positioned(
+          left: 12,
+          right: 12,
+          top: 12,
+          child: _tarjeta(compacto: true),
+        ),
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 12,
+          child: _barraMarcas(),
+        ),
+      ],
+    );
+  }
+
+  Widget _mapaWidget() {
     return MapWidget(
-      key: ValueKey('${centro.lng},${centro.lat}'),
+      key: const ValueKey('mapa-mundi'),
       styleUri: MapboxStyles.MAPBOX_STREETS,
-      viewport: CameraViewportState(center: Point(coordinates: centro), zoom: punto == null ? 3 : 13),
+      viewport: _vistaMundo,
       onMapCreated: (mapa) => _mapa = mapa,
       onStyleLoadedListener: (_) {
-        _marcarPunto();
+        _estiloListo = true;
+        final geojson = _marcas?.geojson;
+        if (geojson != null) {
+          _aplicarMarcas(geojson);
+        } else {
+          _asegurarCapas();
+        }
       },
+      onMapIdleListener: (_) => _programarVista(),
       onMapLoadErrorListener: (evento) {
         if (!mounted) {
           return;
@@ -232,6 +522,103 @@ class _ConexionPageState extends State<ConexionPage> {
       },
     );
   }
+
+  Widget _tarjeta({bool compacto = false}) {
+    return _EstadoConexion(
+      cargando: _cargando,
+      salud: _salud,
+      errorRed: _errorRed,
+      apiBase: _apiBase,
+      compacto: compacto,
+      onProbar: () {
+        _comprobar();
+        _vistaConsultada = null;
+        _cargarSiniestros();
+      },
+    );
+  }
+
+  Widget _barraMarcas() {
+    final marcas = _marcas;
+    final scheme = Theme.of(context).colorScheme;
+    final texto = _errorMarcas ??
+        (marcas == null
+            ? 'Esperando las ubicaciones de siniestros.'
+            : marcas.agrupados
+            ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas en esta vista.'
+            : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.');
+    final ayuda = marcas == null
+        ? null
+        : marcas.agrupados
+        ? 'Cada círculo naranja agrupa siniestros de esa zona. Acercá el mapa para verlos uno por uno.'
+        : marcas.recorte
+        ? 'Hay más siniestros que los dibujados. Acercá un poco más.'
+        : 'El punto rojo tiene fallecidos. El verde oscuro no.';
+    return Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(16),
+      color: scheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (_cargandoMarcas)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  Icon(Icons.place, size: 18, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(child: Text(texto)),
+              ],
+            ),
+            if (ayuda != null) ...[
+              const SizedBox(height: 4),
+              Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
+            ],
+            if (_seleccionTitulo != null) ...[
+              const SizedBox(height: 8),
+              Text(_seleccionTitulo!, style: Theme.of(context).textTheme.titleSmall),
+              if (_seleccionDetalle != null && _seleccionDetalle!.isNotEmpty)
+                Text(_seleccionDetalle!),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                OutlinedButton(
+                  onPressed: () => _volar(0, 15, 1.1),
+                  child: const Text('Mapa mundi'),
+                ),
+                FilledButton(
+                  onPressed: () => _volar(-70.6, -37.5, 4.2),
+                  child: const Text('Ver siniestros'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String _miles(int valor) {
+  final texto = valor.abs().toString();
+  final buffer = StringBuffer(valor < 0 ? '-' : '');
+  for (var i = 0; i < texto.length; i++) {
+    if (i > 0 && (texto.length - i) % 3 == 0) {
+      buffer.write('.');
+    }
+    buffer.write(texto[i]);
+  }
+  return buffer.toString();
 }
 
 class _EstadoConexion extends StatelessWidget {
@@ -239,12 +626,16 @@ class _EstadoConexion extends StatelessWidget {
     required this.cargando,
     required this.salud,
     required this.errorRed,
+    required this.apiBase,
+    required this.compacto,
     required this.onProbar,
   });
 
   final bool cargando;
   final Salud? salud;
   final String? errorRed;
+  final String apiBase;
+  final bool compacto;
   final VoidCallback onProbar;
 
   @override
@@ -264,7 +655,7 @@ class _EstadoConexion extends StatelessWidget {
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.all(compacto ? 10 : 16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -284,9 +675,11 @@ class _EstadoConexion extends StatelessWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Text(detalle),
-            if (salud != null && errorRed == null) ...[
+            if (!compacto || errorRed != null || salud?.ok == false) ...[
+              const SizedBox(height: 8),
+              Text(detalle),
+            ],
+            if (!compacto && salud != null && errorRed == null) ...[
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
@@ -342,7 +735,7 @@ class _Aviso extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 460),
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [

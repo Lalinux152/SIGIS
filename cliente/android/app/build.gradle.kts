@@ -19,6 +19,7 @@ android {
         applicationId = "com.sigis.sigis"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
+        // El SDK de Mapbox pide 21. Flutter ya publica 24 en flutter.minSdkVersion.
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION

@@ -1,4 +1,4 @@
-"""API mínima para comprobar PostgreSQL, PostGIS y un punto de prueba."""
+"""API de SIGIS: salud de PostGIS y ubicaciones de la tabla siniestros."""
 
 import os
 from pathlib import Path
@@ -119,6 +119,195 @@ def salud() -> dict:
                     "lng": punto["lng"],
                     "lat": punto["lat"],
                 },
+            }
+    finally:
+        conn.close()
+
+
+def _acotar(valor: float, minimo: float, maximo: float) -> float:
+    if valor != valor or valor in (float("inf"), float("-inf")):
+        return minimo
+    return min(max(valor, minimo), maximo)
+
+
+def _etiqueta(cantidad: int) -> str:
+    if cantidad >= 1_000_000:
+        return f"{cantidad / 1_000_000:.1f} M"
+    if cantidad >= 1000:
+        return f"{round(cantidad / 1000)} mil"
+    return str(cantidad)
+
+
+def _celda(zoom: float, en_vista: int) -> float | None:
+    """Tamaño de grilla en grados. None pide un punto por siniestro."""
+    if zoom >= 13 and en_vista <= 5000:
+        return None
+    ancho = 360.0 / (2 ** min(max(zoom, 0.0), 22.0))
+    return max(ancho / 8.0, 0.01)
+
+
+def _envelopes(oeste: float, sur: float, este: float, norte: float) -> list[tuple[float, float, float, float]]:
+    if oeste <= este:
+        return [(oeste, sur, este, norte)]
+    return [(oeste, sur, 180.0, norte), (-180.0, sur, este, norte)]
+
+
+def _feature(lng: float, lat: float, propiedades: dict) -> dict:
+    return {
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [lng, lat]},
+        "properties": propiedades,
+    }
+
+
+@app.get("/siniestros")
+def siniestros(
+    oeste: float = -180,
+    sur: float = -85,
+    este: float = 180,
+    norte: float = 85,
+    zoom: float = 1,
+) -> dict:
+    """Devuelve las ubicaciones de siniestros dentro de la vista del mapa.
+
+    Con el mapa alejado agrupa los puntos en una grilla para no mandar
+    cientos de miles de coordenadas. Al acercar, devuelve cada siniestro.
+    """
+    oeste = _acotar(oeste, -180, 180)
+    este = _acotar(este, -180, 180)
+    sur = _acotar(sur, -85, 85)
+    norte = _acotar(norte, -85, 85)
+    if sur > norte:
+        sur, norte = norte, sur
+    zoom = _acotar(zoom, 0, 22)
+    cajas = _envelopes(oeste, sur, este, norte)
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '20s'")
+            try:
+                cur.execute("SELECT COUNT(*)::int AS total FROM siniestros")
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                    "y servidor/scripts/cargar_siniestros.py.",
+                )
+            total = cur.fetchone()["total"]
+
+            en_vista = 0
+            for caja in cajas:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS n
+                    FROM siniestros
+                    WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                    """,
+                    caja,
+                )
+                en_vista += cur.fetchone()["n"]
+
+            celda = _celda(zoom, en_vista)
+            features: list[dict] = []
+            if celda is None:
+                for caja in cajas:
+                    cur.execute(
+                        """
+                        SELECT fid,
+                               fecha::text AS fecha,
+                               COALESCE(comuna, '') AS comuna,
+                               COALESCE(region, '') AS region,
+                               COALESCE(tipo_siniestro, 'Siniestro') AS tipo,
+                               COALESCE(fallecidos, 0)::int AS fallecidos,
+                               COALESCE(total_lesionados, 0)::int AS lesionados,
+                               longitud::float8 AS lng,
+                               latitud::float8 AS lat
+                        FROM siniestros
+                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                        LIMIT 5000
+                        """,
+                        caja,
+                    )
+                    for fila in cur.fetchall():
+                        lugar = fila["comuna"] or fila["region"] or "sin comuna"
+                        features.append(
+                            _feature(
+                                fila["lng"],
+                                fila["lat"],
+                                {
+                                    "agrupado": False,
+                                    "cantidad": 1,
+                                    "fallecidos": fila["fallecidos"],
+                                    "etiqueta": "",
+                                    "titulo": fila["tipo"],
+                                    "detalle": (
+                                        f"{fila['fecha']} · {lugar} · "
+                                        f"fallecidos {fila['fallecidos']} · "
+                                        f"lesionados {fila['lesionados']}"
+                                    ),
+                                },
+                            )
+                        )
+            else:
+                vistos: dict[tuple[float, float], dict] = {}
+                for caja in cajas:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*)::int AS cantidad,
+                               COALESCE(SUM(fallecidos), 0)::int AS fallecidos,
+                               AVG(longitud)::float8 AS lng,
+                               AVG(latitud)::float8 AS lat
+                        FROM siniestros
+                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                        GROUP BY ST_SnapToGrid(geom, %s, %s)
+                        """,
+                        (*caja, celda, celda),
+                    )
+                    for fila in cur.fetchall():
+                        if fila["lng"] is None or fila["lat"] is None:
+                            continue
+                        clave = (round(fila["lng"], 5), round(fila["lat"], 5))
+                        previo = vistos.get(clave)
+                        if previo is None:
+                            vistos[clave] = fila
+                        else:
+                            previo["cantidad"] += fila["cantidad"]
+                            previo["fallecidos"] += fila["fallecidos"]
+                for fila in vistos.values():
+                    cantidad = fila["cantidad"]
+                    features.append(
+                        _feature(
+                            fila["lng"],
+                            fila["lat"],
+                            {
+                                "agrupado": True,
+                                "cantidad": cantidad,
+                                "fallecidos": fila["fallecidos"],
+                                "etiqueta": _etiqueta(cantidad),
+                                "titulo": f"{cantidad} siniestros",
+                                "detalle": (
+                                    "Zona agrupada. Acercá el mapa para ver cada siniestro."
+                                ),
+                            },
+                        )
+                    )
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Ubicaciones de la tabla siniestros.",
+                "total": total,
+                "en_vista": en_vista,
+                "devueltos": len(features),
+                "agrupados": celda is not None,
+                "recorte": celda is None and len(features) < en_vista,
+                "geojson": {"type": "FeatureCollection", "features": features},
             }
     finally:
         conn.close()
