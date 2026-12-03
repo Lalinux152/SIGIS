@@ -4,3 +4,4 @@ servidor/datos/*.csv
 __pycache__/
 *.pyc
 .pytest_cache/
+sigis-prueba.apk
