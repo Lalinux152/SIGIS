@@ -1,6 +1,7 @@
-"""API de SIGIS: salud de PostGIS y ubicaciones de la tabla siniestros."""
+"""API de SIGIS: salud de PostGIS, siniestros y recorridos RED."""
 
 import os
+import threading
 from pathlib import Path
 
 import psycopg
@@ -9,9 +10,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
+from .red import RedError, obtener_red, planificar_puntos, precargar
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 app = FastAPI(title="SIGIS", version="0.1.0")
+
+
+@app.on_event("startup")
+def _precargar_red() -> None:
+    threading.Thread(target=precargar, daemon=True).start()
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -152,6 +162,46 @@ def _envelopes(oeste: float, sur: float, este: float, norte: float) -> list[tupl
     return [(oeste, sur, 180.0, norte), (-180.0, sur, este, norte)]
 
 
+def _texto(valor: object) -> str:
+    if valor is None:
+        return ""
+    return str(valor).strip()
+
+
+def _numero_calle(valor: object) -> str | None:
+    try:
+        numero = float(valor)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if numero <= 0:
+        return None
+    if numero.is_integer():
+        return str(int(numero))
+    return str(numero)
+
+
+def _direccion(fila: dict) -> str:
+    """Calle del siniestro, con la comuna si hace falta para ubicarla."""
+    explicita = _texto(fila.get("direccion"))
+    calle_uno = _texto(fila.get("calle_uno"))
+    calle_dos = _texto(fila.get("calle_dos"))
+    if explicita:
+        base = explicita
+    elif calle_uno and calle_dos:
+        base = f"{calle_uno} y {calle_dos}"
+    elif calle_uno:
+        numero = _numero_calle(fila.get("numero"))
+        base = f"{calle_uno} {numero}" if numero else calle_uno
+    else:
+        base = _texto(fila.get("ubicacion"))
+    comuna = _texto(fila.get("comuna"))
+    if base and comuna and comuna.lower() not in base.lower():
+        return f"{base}, {comuna}"
+    if base:
+        return base
+    return comuna or _texto(fila.get("region")) or "sin dirección"
+
+
 def _feature(lng: float, lat: float, propiedades: dict) -> dict:
     return {
         "type": "Feature",
@@ -226,6 +276,11 @@ def siniestros(
                                COALESCE(tipo_siniestro, 'Siniestro') AS tipo,
                                COALESCE(fallecidos, 0)::int AS fallecidos,
                                COALESCE(total_lesionados, 0)::int AS lesionados,
+                               COALESCE(direccion, '') AS direccion,
+                               COALESCE(calle_uno, '') AS calle_uno,
+                               COALESCE(calle_dos, '') AS calle_dos,
+                               numero,
+                               COALESCE(ubicacion, '') AS ubicacion,
                                longitud::float8 AS lng,
                                latitud::float8 AS lat
                         FROM siniestros
@@ -235,7 +290,7 @@ def siniestros(
                         caja,
                     )
                     for fila in cur.fetchall():
-                        lugar = fila["comuna"] or fila["region"] or "sin comuna"
+                        direccion = _direccion(fila)
                         features.append(
                             _feature(
                                 fila["lng"],
@@ -245,9 +300,12 @@ def siniestros(
                                     "cantidad": 1,
                                     "fallecidos": fila["fallecidos"],
                                     "etiqueta": "",
+                                    "lng": fila["lng"],
+                                    "lat": fila["lat"],
+                                    "direccion": direccion,
                                     "titulo": fila["tipo"],
                                     "detalle": (
-                                        f"{fila['fecha']} · {lugar} · "
+                                        f"{fila['fecha']} · {direccion} · "
                                         f"fallecidos {fila['fallecidos']} · "
                                         f"lesionados {fila['lesionados']}"
                                     ),
@@ -290,6 +348,9 @@ def siniestros(
                                 "cantidad": cantidad,
                                 "fallecidos": fila["fallecidos"],
                                 "etiqueta": _etiqueta(cantidad),
+                                "lng": fila["lng"],
+                                "lat": fila["lat"],
+                                "direccion": "",
                                 "titulo": f"{cantidad} siniestros",
                                 "detalle": (
                                     "Zona agrupada. Acercá el mapa para ver cada siniestro."
@@ -311,3 +372,20 @@ def siniestros(
             }
     finally:
         conn.close()
+
+
+@app.get("/red/ruta")
+def red_ruta(
+    origen_lng: float,
+    origen_lat: float,
+    destino_lng: float,
+    destino_lat: float,
+) -> dict:
+    """Arma un viaje con buses, metro y tren de la Red de Santiago."""
+    try:
+        red = obtener_red()
+        return planificar_puntos(red, origen_lat, origen_lng, destino_lat, destino_lng)
+    except RedError as exc:
+        return _paso("red", str(exc))
+    except Exception as exc:
+        return _paso("red", f"No pude armar el recorrido RED. {exc}")

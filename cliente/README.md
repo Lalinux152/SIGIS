@@ -4,6 +4,8 @@ App Flutter que usa la persona. Muestra el estado de la conexión y el mapa. No 
 
 La URL del servidor entra por `API_BASE` (por defecto `http://127.0.0.1:8000`). El token público de Mapbox entra por `ACCESS_TOKEN`.
 
+Con el mapa se puede buscar una dirección, usar la ubicación del dispositivo y trazar la ruta hasta un lugar o hasta un siniestro. El token público tiene que incluir Geocoding API y Directions API, además de los permisos del mapa. Eso se activa al editar el token en https://account.mapbox.com/access-tokens/. El navegador pide permiso de ubicación cuando tocás "Mi ubicación" o "Cómo llegar".
+
 ```bash
 flutter pub get
 flutter run -d chrome \
