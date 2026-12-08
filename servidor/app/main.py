@@ -6,7 +6,7 @@ from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
@@ -208,6 +208,13 @@ def _feature(lng: float, lat: float, propiedades: dict) -> dict:
         "geometry": {"type": "Point", "coordinates": [lng, lat]},
         "properties": propiedades,
     }
+
+
+def _filtro_comuna(comuna: str | None) -> str | None:
+    if comuna is None:
+        return None
+    limpia = comuna.strip()
+    return limpia or None
 
 
 @app.get("/siniestros")
