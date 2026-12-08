@@ -5,7 +5,7 @@ from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
@@ -160,6 +160,13 @@ def _feature(lng: float, lat: float, propiedades: dict) -> dict:
     }
 
 
+def _filtro_comuna(comuna: str | None) -> str | None:
+    if comuna is None:
+        return None
+    limpia = comuna.strip()
+    return limpia or None
+
+
 @app.get("/siniestros")
 def siniestros(
     oeste: float = -180,
@@ -308,6 +315,173 @@ def siniestros(
                 "agrupados": celda is not None,
                 "recorte": celda is None and len(features) < en_vista,
                 "geojson": {"type": "FeatureCollection", "features": features},
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/siniestros/listado")
+def siniestros_listado(
+    anio: int | None = Query(default=None, ge=2020, le=2025),
+    comuna: str | None = None,
+    limit: int = Query(default=500, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    """Listado simple para tablas y depuración de frontend."""
+    comuna = _filtro_comuna(comuna)
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '20s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS total
+                    FROM siniestros
+                    WHERE (%s::int IS NULL OR anio = %s)
+                      AND (%s::text IS NULL OR comuna = %s)
+                    """,
+                    (anio, anio, comuna, comuna),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                    "y servidor/scripts/cargar_siniestros.py.",
+                )
+
+            total = cur.fetchone()["total"]
+            cur.execute(
+                """
+                SELECT fid,
+                       fecha::text AS fecha,
+                       anio,
+                       COALESCE(comuna, '') AS comuna,
+                       COALESCE(region, '') AS region,
+                       COALESCE(tipo_siniestro, 'Siniestro') AS tipo_siniestro,
+                       COALESCE(fallecidos, 0)::int AS fallecidos,
+                       COALESCE(total_lesionados, 0)::int AS lesionados,
+                       latitud::float8 AS lat,
+                       longitud::float8 AS lng
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                  AND (%s::text IS NULL OR comuna = %s)
+                ORDER BY fecha DESC, fid DESC
+                LIMIT %s OFFSET %s
+                """,
+                (anio, anio, comuna, comuna, limit, offset),
+            )
+            filas = cur.fetchall()
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Listado filtrado de siniestros.",
+                "filtros": {
+                    "anio": anio,
+                    "comuna": comuna,
+                    "limit": limit,
+                    "offset": offset,
+                },
+                "total": total,
+                "devueltos": len(filas),
+                "filas": filas,
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/siniestros/resumen")
+def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025)) -> dict:
+    """Métricas rápidas para dashboard inicial."""
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '20s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS total,
+                           MIN(anio)::int AS desde,
+                           MAX(anio)::int AS hasta
+                    FROM siniestros
+                    WHERE (%s::int IS NULL OR anio = %s)
+                    """,
+                    (anio, anio),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                    "y servidor/scripts/cargar_siniestros.py.",
+                )
+
+            base = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT comuna,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                  AND comuna IS NOT NULL AND comuna <> ''
+                GROUP BY comuna
+                ORDER BY siniestros DESC
+                LIMIT 10
+                """,
+                (anio, anio),
+            )
+            top_comunas = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT to_char(date_trunc('month', fecha), 'YYYY-MM') AS mes,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                GROUP BY 1
+                ORDER BY 1
+                """,
+                (anio, anio),
+            )
+            serie_mensual = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT COALESCE(causa_nueva, causa, 'Sin causa') AS causa,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                GROUP BY 1
+                ORDER BY siniestros DESC
+                LIMIT 10
+                """,
+                (anio, anio),
+            )
+            top_causas = cur.fetchall()
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Resumen para dashboard de siniestros.",
+                "filtros": {"anio": anio},
+                "total": base["total"],
+                "desde": base["desde"],
+                "hasta": base["hasta"],
+                "top_comunas": top_comunas,
+                "serie_mensual": serie_mensual,
+                "top_causas": top_causas,
             }
     finally:
         conn.close()
