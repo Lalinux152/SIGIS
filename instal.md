@@ -11,7 +11,7 @@ Probado en Ubuntu 24.04 con PostgreSQL 16, PostGIS 3.4, Python 3.12 y Flutter 3.
 - Python 3.12 o superior, con el módulo `venv`.
 - Flutter stable con Dart 3.13 o superior. El `pubspec.yaml` de la app pide `sdk: ^3.13.5`.
 - Google Chrome, para ver el mapa. El SDK de Mapbox funciona en Chrome, Android e iOS. En el escritorio Linux no hay mapa nativo.
-- Un token público de Mapbox (`pk...`) si querés ver el mapa. Sin token igual se puede comprobar la API y PostGIS. Se crea en https://account.mapbox.com/access-tokens/.
+- Un token público de Mapbox (`pk...`) si querés ver el mapa. Sin token igual se puede comprobar la API y PostGIS. Se crea en https://account.mapbox.com/access-tokens/. Para buscar direcciones y calcular rutas, el token tiene que incluir Geocoding API y Directions API.
 
 ## 1. Clonar el proyecto
 

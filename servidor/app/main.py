@@ -1,6 +1,7 @@
-"""API de SIGIS: salud de PostGIS y ubicaciones de la tabla siniestros."""
+"""API de SIGIS: salud de PostGIS, siniestros y recorridos RED."""
 
 import os
+import threading
 from pathlib import Path
 
 import psycopg
@@ -9,9 +10,18 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
+from .red import RedError, obtener_red, planificar_puntos, precargar
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 app = FastAPI(title="SIGIS", version="0.1.0")
+
+
+@app.on_event("startup")
+def _precargar_red() -> None:
+    threading.Thread(target=precargar, daemon=True).start()
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -152,6 +162,46 @@ def _envelopes(oeste: float, sur: float, este: float, norte: float) -> list[tupl
     return [(oeste, sur, 180.0, norte), (-180.0, sur, este, norte)]
 
 
+def _texto(valor: object) -> str:
+    if valor is None:
+        return ""
+    return str(valor).strip()
+
+
+def _numero_calle(valor: object) -> str | None:
+    try:
+        numero = float(valor)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if numero <= 0:
+        return None
+    if numero.is_integer():
+        return str(int(numero))
+    return str(numero)
+
+
+def _direccion(fila: dict) -> str:
+    """Calle del siniestro, con la comuna si hace falta para ubicarla."""
+    explicita = _texto(fila.get("direccion"))
+    calle_uno = _texto(fila.get("calle_uno"))
+    calle_dos = _texto(fila.get("calle_dos"))
+    if explicita:
+        base = explicita
+    elif calle_uno and calle_dos:
+        base = f"{calle_uno} y {calle_dos}"
+    elif calle_uno:
+        numero = _numero_calle(fila.get("numero"))
+        base = f"{calle_uno} {numero}" if numero else calle_uno
+    else:
+        base = _texto(fila.get("ubicacion"))
+    comuna = _texto(fila.get("comuna"))
+    if base and comuna and comuna.lower() not in base.lower():
+        return f"{base}, {comuna}"
+    if base:
+        return base
+    return comuna or _texto(fila.get("region")) or "sin dirección"
+
+
 def _feature(lng: float, lat: float, propiedades: dict) -> dict:
     return {
         "type": "Feature",
@@ -233,6 +283,11 @@ def siniestros(
                                COALESCE(tipo_siniestro, 'Siniestro') AS tipo,
                                COALESCE(fallecidos, 0)::int AS fallecidos,
                                COALESCE(total_lesionados, 0)::int AS lesionados,
+                               COALESCE(direccion, '') AS direccion,
+                               COALESCE(calle_uno, '') AS calle_uno,
+                               COALESCE(calle_dos, '') AS calle_dos,
+                               numero,
+                               COALESCE(ubicacion, '') AS ubicacion,
                                longitud::float8 AS lng,
                                latitud::float8 AS lat
                         FROM siniestros
@@ -242,7 +297,7 @@ def siniestros(
                         caja,
                     )
                     for fila in cur.fetchall():
-                        lugar = fila["comuna"] or fila["region"] or "sin comuna"
+                        direccion = _direccion(fila)
                         features.append(
                             _feature(
                                 fila["lng"],
@@ -252,9 +307,12 @@ def siniestros(
                                     "cantidad": 1,
                                     "fallecidos": fila["fallecidos"],
                                     "etiqueta": "",
+                                    "lng": fila["lng"],
+                                    "lat": fila["lat"],
+                                    "direccion": direccion,
                                     "titulo": fila["tipo"],
                                     "detalle": (
-                                        f"{fila['fecha']} · {lugar} · "
+                                        f"{fila['fecha']} · {direccion} · "
                                         f"fallecidos {fila['fallecidos']} · "
                                         f"lesionados {fila['lesionados']}"
                                     ),
@@ -297,6 +355,9 @@ def siniestros(
                                 "cantidad": cantidad,
                                 "fallecidos": fila["fallecidos"],
                                 "etiqueta": _etiqueta(cantidad),
+                                "lng": fila["lng"],
+                                "lat": fila["lat"],
+                                "direccion": "",
                                 "titulo": f"{cantidad} siniestros",
                                 "detalle": (
                                     "Zona agrupada. Acercá el mapa para ver cada siniestro."
@@ -320,168 +381,18 @@ def siniestros(
         conn.close()
 
 
-@app.get("/siniestros/listado")
-def siniestros_listado(
-    anio: int | None = Query(default=None, ge=2020, le=2025),
-    comuna: str | None = None,
-    limit: int = Query(default=500, ge=1, le=5000),
-    offset: int = Query(default=0, ge=0),
+@app.get("/red/ruta")
+def red_ruta(
+    origen_lng: float,
+    origen_lat: float,
+    destino_lng: float,
+    destino_lat: float,
 ) -> dict:
-    """Listado simple para tablas y depuración de frontend."""
-    comuna = _filtro_comuna(comuna)
-
+    """Arma un viaje con buses, metro y tren de la Red de Santiago."""
     try:
-        conn = psycopg.connect(conninfo())
+        red = obtener_red()
+        return planificar_puntos(red, origen_lat, origen_lng, destino_lat, destino_lng)
+    except RedError as exc:
+        return _paso("red", str(exc))
     except Exception as exc:
-        return _paso("postgres", _detalle_postgres(exc))
-
-    try:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SET statement_timeout = '20s'")
-            try:
-                cur.execute(
-                    """
-                    SELECT COUNT(*)::int AS total
-                    FROM siniestros
-                    WHERE (%s::int IS NULL OR anio = %s)
-                      AND (%s::text IS NULL OR comuna = %s)
-                    """,
-                    (anio, anio, comuna, comuna),
-                )
-            except psycopg.errors.UndefinedTable:
-                conn.rollback()
-                return _paso(
-                    "tabla",
-                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
-                    "y servidor/scripts/cargar_siniestros.py.",
-                )
-
-            total = cur.fetchone()["total"]
-            cur.execute(
-                """
-                SELECT fid,
-                       fecha::text AS fecha,
-                       anio,
-                       COALESCE(comuna, '') AS comuna,
-                       COALESCE(region, '') AS region,
-                       COALESCE(tipo_siniestro, 'Siniestro') AS tipo_siniestro,
-                       COALESCE(fallecidos, 0)::int AS fallecidos,
-                       COALESCE(total_lesionados, 0)::int AS lesionados,
-                       latitud::float8 AS lat,
-                       longitud::float8 AS lng
-                FROM siniestros
-                WHERE (%s::int IS NULL OR anio = %s)
-                  AND (%s::text IS NULL OR comuna = %s)
-                ORDER BY fecha DESC, fid DESC
-                LIMIT %s OFFSET %s
-                """,
-                (anio, anio, comuna, comuna, limit, offset),
-            )
-            filas = cur.fetchall()
-
-            return {
-                "ok": True,
-                "paso": "listo",
-                "detalle": "Listado filtrado de siniestros.",
-                "filtros": {
-                    "anio": anio,
-                    "comuna": comuna,
-                    "limit": limit,
-                    "offset": offset,
-                },
-                "total": total,
-                "devueltos": len(filas),
-                "filas": filas,
-            }
-    finally:
-        conn.close()
-
-
-@app.get("/siniestros/resumen")
-def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025)) -> dict:
-    """Métricas rápidas para dashboard inicial."""
-    try:
-        conn = psycopg.connect(conninfo())
-    except Exception as exc:
-        return _paso("postgres", _detalle_postgres(exc))
-
-    try:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SET statement_timeout = '20s'")
-            try:
-                cur.execute(
-                    """
-                    SELECT COUNT(*)::int AS total,
-                           MIN(anio)::int AS desde,
-                           MAX(anio)::int AS hasta
-                    FROM siniestros
-                    WHERE (%s::int IS NULL OR anio = %s)
-                    """,
-                    (anio, anio),
-                )
-            except psycopg.errors.UndefinedTable:
-                conn.rollback()
-                return _paso(
-                    "tabla",
-                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
-                    "y servidor/scripts/cargar_siniestros.py.",
-                )
-
-            base = cur.fetchone()
-
-            cur.execute(
-                """
-                SELECT comuna,
-                       COUNT(*)::int AS siniestros
-                FROM siniestros
-                WHERE (%s::int IS NULL OR anio = %s)
-                  AND comuna IS NOT NULL AND comuna <> ''
-                GROUP BY comuna
-                ORDER BY siniestros DESC
-                LIMIT 10
-                """,
-                (anio, anio),
-            )
-            top_comunas = cur.fetchall()
-
-            cur.execute(
-                """
-                SELECT to_char(date_trunc('month', fecha), 'YYYY-MM') AS mes,
-                       COUNT(*)::int AS siniestros
-                FROM siniestros
-                WHERE (%s::int IS NULL OR anio = %s)
-                GROUP BY 1
-                ORDER BY 1
-                """,
-                (anio, anio),
-            )
-            serie_mensual = cur.fetchall()
-
-            cur.execute(
-                """
-                SELECT COALESCE(causa_nueva, causa, 'Sin causa') AS causa,
-                       COUNT(*)::int AS siniestros
-                FROM siniestros
-                WHERE (%s::int IS NULL OR anio = %s)
-                GROUP BY 1
-                ORDER BY siniestros DESC
-                LIMIT 10
-                """,
-                (anio, anio),
-            )
-            top_causas = cur.fetchall()
-
-            return {
-                "ok": True,
-                "paso": "listo",
-                "detalle": "Resumen para dashboard de siniestros.",
-                "filtros": {"anio": anio},
-                "total": base["total"],
-                "desde": base["desde"],
-                "hasta": base["hasta"],
-                "top_comunas": top_comunas,
-                "serie_mensual": serie_mensual,
-                "top_causas": top_causas,
-            }
-    finally:
-        conn.close()
+        return _paso("red", f"No pude armar el recorrido RED. {exc}")

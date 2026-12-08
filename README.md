@@ -41,6 +41,6 @@ flutter run -d chrome \
   --dart-define=ACCESS_TOKEN="$MAPBOX_ACCESS_TOKEN"
 ```
 
-`ACCESS_TOKEN` es el token público de tu cuenta de Mapbox (`pk...`). Sin ese token la app igual muestra si la API y PostGIS responden; el mapa aparece cuando el token está definido.
+`ACCESS_TOKEN` es el token público de tu cuenta de Mapbox (`pk...`). Sin ese token la app igual muestra si la API y PostGIS responden; el mapa aparece cuando el token está definido. Para buscar una dirección y trazar cómo llegar, el token también necesita Geocoding API y Directions API.
 
 En un emulador Android la API del host es `http://10.0.2.2:8000`, no `127.0.0.1`.

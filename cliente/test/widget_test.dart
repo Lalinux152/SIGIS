@@ -2,7 +2,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sigis/main.dart';
 
 void main() {
-  testWidgets('muestra la pantalla de conexión sin consultar la red', (tester) async {
+  testWidgets('muestra la pantalla de conexión sin consultar la red', (
+    tester,
+  ) async {
     await tester.pumpWidget(const SigisApp(autocomprobar: false));
 
     expect(find.text('SIGIS'), findsOneWidget);
