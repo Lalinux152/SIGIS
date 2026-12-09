@@ -225,3 +225,55 @@ Archivos de cierre:
 - `servidor/scripts/ejecutar_fase1_rm.sh`
 - `servidor/scripts/validar_fase1_rm.sh`
 - `servidor/sql/014_validacion_fase1_rm.sql`
+
+## Perfeccionamiento Fase 1 (paso 1)
+
+Sensibilidad implementada ahora:
+
+- Pesos de severidad: A (10/5/3/1), B (30/10/3/1), C (1/1/1/1)
+- Umbral de asignacion: 15, 30 y 50 metros
+
+Ejecucion:
+
+```bash
+cd servidor
+./scripts/ejecutar_sensibilidad_1.sh
+```
+
+Salida:
+
+- tabla `fase1_sensibilidad_pesos_umbral_resumen`
+- reporte en `servidor/reports/fase1_sensibilidad1_YYYYMMDD_HHMMSS.txt`
+
+Archivos de este paso:
+
+- `servidor/sql/015_sensibilidad_1_pesos_umbral_rm.sql`
+- `servidor/scripts/ejecutar_sensibilidad_1.sh`
+
+## Perfeccionamiento Fase 1 (paso 2)
+
+Sensibilidad implementada ahora:
+
+- normalizacion alternativa `minmax_directa`
+- variante `log_p01p99_shrink` (shrinkage simple en H y F)
+- comparacion contra `base_actual` con:
+	- deltas de promedio y p95 del indice
+	- delta de cantidad de tramos alto/muy_alto
+
+Ejecucion:
+
+```bash
+cd servidor
+./scripts/ejecutar_sensibilidad_2.sh
+```
+
+Salida:
+
+- tabla `fase1_sensibilidad_norm_suav_detalle`
+- tabla `fase1_sensibilidad_norm_suav_resumen`
+- reporte en `servidor/reports/fase1_sensibilidad2_YYYYMMDD_HHMMSS.txt`
+
+Archivos de este paso:
+
+- `servidor/sql/016_sensibilidad_2_normalizacion_suavizado_rm.sql`
+- `servidor/scripts/ejecutar_sensibilidad_2.sh`
