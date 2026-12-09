@@ -197,3 +197,31 @@ Scripts/SQL involucrados:
 - `servidor/sql/011_indice_final_tramo_ventana_rm.sql`
 - `servidor/sql/012_entorno_tramo_rm.sql`
 - `servidor/sql/013_indice_final_con_e_y_niveles_rm.sql`
+
+## Cierre reproducible Fase 1
+
+Para cerrar Fase 1 en una maquina (ejecucion + validacion + reporte):
+
+```bash
+cd servidor
+./scripts/ejecutar_fase1_rm.sh
+```
+
+Para solo validar (sin recalcular 003..013):
+
+```bash
+cd servidor
+./scripts/validar_fase1_rm.sh
+```
+
+Salida esperada:
+
+- imprime chequeos de existencia de tablas/vistas clave
+- imprime conteos base, cobertura de asignacion 30m, rango del indice y niveles
+- genera un reporte en `servidor/reports/fase1_validacion_YYYYMMDD_HHMMSS.txt`
+
+Archivos de cierre:
+
+- `servidor/scripts/ejecutar_fase1_rm.sh`
+- `servidor/scripts/validar_fase1_rm.sh`
+- `servidor/sql/014_validacion_fase1_rm.sql`

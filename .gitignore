@@ -1,6 +1,7 @@
 servidor/.venv/
 servidor/.env
 servidor/datos/
+servidor/reports/
 __pycache__/
 *.pyc
 .pytest_cache/
