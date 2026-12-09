@@ -70,3 +70,42 @@ Parámetros:
 
 - `oeste`, `sur`, `este`, `norte`: límites de la vista
 - `zoom`: nivel 0..22
+
+## Red vial OSM (Region Metropolitana)
+
+Para construir el indice por segmento, primero hay que cargar la red vial de la RM.
+
+Metodo recomendado (estable): Geofabrik (shapefile Chile) + recorte por bbox RM.
+
+```bash
+cd servidor
+source .venv/bin/activate
+pip install -r requirements.txt
+python scripts/cargar_red_vial_rm_geofabrik.py
+```
+
+Este script descarga `chile-latest-free.shp.zip`, extrae `roads` y carga
+la tabla `red_vial_osm_rm` con indices y largo en metros.
+
+El script `scripts/cargar_red_vial_rm.py`:
+
+- descarga vias desde Overpass (OpenStreetMap),
+- crea/recarga la tabla `red_vial_osm_rm`,
+- calcula largo en metros e indices espaciales.
+
+Overpass puede fallar por limites/bloqueos de IP. Si eso pasa, usar el
+metodo Geofabrik de arriba.
+
+Ejecucion:
+
+```bash
+cd servidor
+source .venv/bin/activate
+python scripts/cargar_red_vial_rm.py
+```
+
+Chequeo rapido:
+
+```bash
+PGPASSWORD=sigis psql -h localhost -p 5432 -U sigis -d mapa -P pager=off -c "SELECT count(*) AS vias, min(length_m) AS min_m, max(length_m) AS max_m FROM red_vial_osm_rm;"
+```
