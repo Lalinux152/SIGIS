@@ -277,3 +277,31 @@ Archivos de este paso:
 
 - `servidor/sql/016_sensibilidad_2_normalizacion_suavizado_rm.sql`
 - `servidor/scripts/ejecutar_sensibilidad_2.sh`
+
+## Perfeccionamiento Fase 1 (paso 3)
+
+Auditoria de completitud de variables de entorno por clase (`urbana`, `rural`, `autopista`).
+
+Ejecucion:
+
+```bash
+cd servidor
+./scripts/ejecutar_auditoria_entorno_rm.sh
+```
+
+Salida:
+
+- tabla `fase1_auditoria_completitud_entorno_detalle`
+- tabla `fase1_auditoria_completitud_entorno_resumen`
+- reporte en `servidor/reports/fase1_auditoria_entorno_YYYYMMDD_HHMMSS.txt`
+
+Archivos de este paso:
+
+- `servidor/sql/017_auditoria_completitud_entorno_rm.sql`
+- `servidor/scripts/ejecutar_auditoria_entorno_rm.sh`
+
+## Evidencia para informe (paso 4)
+
+Plantilla lista para completar y pegar en el informe:
+
+- `servidor/docs/plantilla_evidencia_fase1.md`
