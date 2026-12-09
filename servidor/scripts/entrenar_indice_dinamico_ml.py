@@ -80,6 +80,7 @@ def cargar_dataset(conn: psycopg.Connection) -> pd.DataFrame:
           lag1_severidad,
           roll3_siniestros,
           roll3_severidad,
+          COALESCE(periodo_pandemia, 0) AS periodo_pandemia,
           COALESCE(gap_meses, 1) AS gap_meses,
           e_norm,
           y_siniestros_next,
@@ -165,7 +166,10 @@ def entrenar_poisson(
     model = HistGradientBoostingRegressor(random_state=42, **params)
     pipe = Pipeline([("pre", pre), ("model", model)])
 
+    # Compensa el fuerte desbalance de ceros y baja el peso de anios pandemia.
     w = np.where(y_train > 0, 2.0, 1.0)
+    if "periodo_pandemia" in train_df.columns:
+        w = w * np.where(train_df["periodo_pandemia"].astype(int).to_numpy() == 1, 0.75, 1.0)
     pipe.fit(x_train, y_train, model__sample_weight=w)
     pred = np.maximum(pipe.predict(x_pred), 0.0)
     return pipe, pred
@@ -176,6 +180,7 @@ def seleccionar_parametros(
     val_tune: pd.DataFrame,
     feature_cols_num: list[str],
     feature_cols_cat: list[str],
+    val_year: int,
 ) -> tuple[dict, dict[str, float]]:
     grid = [
         {"loss": "poisson", "max_depth": 6, "learning_rate": 0.05, "max_iter": 220, "min_samples_leaf": 40},
@@ -211,8 +216,9 @@ def seleccionar_parametros(
 
     params, cap10, mae = best
     info = {
-        "val_2023_capture_top10": float(cap10),
-        "val_2023_mae": float(mae),
+        "val_year": float(val_year),
+        "val_capture_top10": float(cap10),
+        "val_mae": float(mae),
     }
     return params, info
 
@@ -220,6 +226,7 @@ def seleccionar_parametros(
 def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.DataFrame]:
     df = preprocesar_features(df)
     df["anio_objetivo"] = pd.to_datetime(df["periodo_objetivo"]).dt.year
+    eval_year = int(df["anio_objetivo"].max())
 
     feature_cols_num = [
         "length_m",
@@ -235,6 +242,7 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
         "lag1_severidad",
         "roll3_siniestros",
         "roll3_severidad",
+        "periodo_pandemia",
         "gap_meses",
         "e_norm",
         "mes",
@@ -245,16 +253,17 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
     ]
     feature_cols_cat = ["clase_via_preliminar", "tipo_dia", "franja_horaria", "highway"]
 
-    train = df[df["anio_objetivo"] <= 2023].copy()
-    test = df[df["anio_objetivo"] == 2024].copy()
+    train = df[df["anio_objetivo"] < eval_year].copy()
+    test = df[df["anio_objetivo"] == eval_year].copy()
 
     if train.empty:
-        raise RuntimeError("No hay filas de entrenamiento (<=2023) para Fase 3.")
+        raise RuntimeError("No hay filas de entrenamiento para Fase 3.")
     if test.empty:
-        raise RuntimeError("No hay filas de validacion (anio objetivo 2024) para Fase 3.")
+        raise RuntimeError(f"No hay filas de validacion para anio objetivo {eval_year}.")
 
-    train_tune = train[train["anio_objetivo"] <= 2022].copy()
-    val_tune = train[train["anio_objetivo"] == 2023].copy()
+    val_year = eval_year - 1
+    train_tune = train[train["anio_objetivo"] < val_year].copy()
+    val_tune = train[train["anio_objetivo"] == val_year].copy()
 
     if train_tune.empty or val_tune.empty:
         train_tune = train.sample(frac=0.8, random_state=42)
@@ -265,9 +274,10 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
         val_tune,
         feature_cols_num,
         feature_cols_cat,
+        val_year,
     )
 
-    model_2024, pred_test = entrenar_poisson(
+    model_eval, pred_test = entrenar_poisson(
         train,
         test,
         feature_cols_num,
@@ -326,11 +336,12 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
     )
 
     metrics = {
-        "mae_2024": mae_model,
-        "rmse_2024": rmse_model,
-        "capture_top10_2024": cap10_model,
-        "mae_baseline_lag1_2024": mae_baseline,
-        "rmse_baseline_lag1_2024": rmse_baseline,
+        "eval_year": float(eval_year),
+        "mae_eval": mae_model,
+        "rmse_eval": rmse_model,
+        "capture_top10_eval": cap10_model,
+        "mae_baseline_lag1_eval": mae_baseline,
+        "rmse_baseline_lag1_eval": rmse_baseline,
         "lift_capture_top10_vs_random": cap10_model / 0.10 if cap10_model > 0 else 0.0,
         "mejora_mae_vs_baseline_pct": ((mae_baseline - mae_model) / mae_baseline * 100.0)
         if mae_baseline > 0
@@ -339,7 +350,7 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
         if rmse_baseline > 0
         else 0.0,
         "n_train": float(len(train)),
-        "n_test_2024": float(len(test)),
+        "n_test_eval": float(len(test)),
         "n_total": float(len(df)),
         **tune_info,
     }
@@ -350,7 +361,7 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.Da
         "feature_cols_cat": feature_cols_cat,
         "params": params,
         "model_full": model_full,
-        "model_2024": model_2024,
+        "model_eval": model_eval,
     }
 
     return model_bundle, metrics, out
@@ -458,7 +469,7 @@ def main() -> None:
     metrics.update(
         {
             "modelo": "HistGradientBoostingRegressor(poisson)+temporal_tuning",
-            "dataset_version": "rm_2017_2024_ml_v1",
+            "dataset_version": "rm_2020_plus_ml_v2",
             "modelo_path": str(MODEL_PATH.relative_to(ROOT)),
             "tabla_score": "indice_dinamico_tramo_mes_rm",
             "generado_en": datetime.now().isoformat(timespec="seconds"),

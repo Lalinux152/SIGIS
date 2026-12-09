@@ -1,7 +1,7 @@
--- Fase 3: dataset temporal para indice dinamico con ML (RM, 2017-2024)
+-- Fase 3: dataset temporal para indice dinamico con ML (RM, 2020+)
 -- Construye base por tramo/ventana/mes y target a mes siguiente.
 
-CREATE OR REPLACE VIEW siniestros_rm_2017_2024_base AS
+CREATE OR REPLACE VIEW siniestros_rm_ml_base AS
 SELECT
   s.fid,
   s.anio,
@@ -39,15 +39,16 @@ SELECT
   COALESCE(s.atropello, 0) + COALESCE(s.bicicleta, 0) + COALESCE(s.motocicleta, 0) AS vulnerables_n
 FROM public.siniestros s
 WHERE s.region ILIKE '%metropolitana%'
-  AND s.anio BETWEEN 2017 AND 2024
+  AND s.anio >= 2020
+  AND s.anio <= (SELECT MAX(anio) FROM public.siniestros)
   AND s.geom IS NOT NULL;
 
-COMMENT ON VIEW siniestros_rm_2017_2024_base IS
-  'Base RM 2017-2024 para Fase 3; incluye ventanas horarias y severidad ponderada A.';
+COMMENT ON VIEW siniestros_rm_ml_base IS
+  'Base RM 2020+ para Fase 3; incluye ventanas horarias y severidad ponderada A.';
 
-DROP TABLE IF EXISTS siniestro_tramo_rm_asignacion_2017_2024;
+DROP TABLE IF EXISTS siniestro_tramo_rm_asignacion_ml;
 
-CREATE TABLE siniestro_tramo_rm_asignacion_2017_2024 AS
+CREATE TABLE siniestro_tramo_rm_asignacion_ml AS
 SELECT
   s.fid,
   s.anio,
@@ -63,7 +64,7 @@ SELECT
   t.clase_via_preliminar,
   t.length_m,
   ST_Distance(s.geom::geography, t.geom::geography) AS distancia_m
-FROM siniestros_rm_2017_2024_base s
+FROM siniestros_rm_ml_base s
 CROSS JOIN LATERAL (
   SELECT
     c.id,
@@ -77,15 +78,15 @@ CROSS JOIN LATERAL (
   LIMIT 1
 ) t;
 
-ALTER TABLE siniestro_tramo_rm_asignacion_2017_2024
+ALTER TABLE siniestro_tramo_rm_asignacion_ml
   ADD PRIMARY KEY (fid);
 
-CREATE INDEX siniestro_tramo_rm_asig_2017_2024_tramo_idx
-  ON siniestro_tramo_rm_asignacion_2017_2024 (tramo_id);
-CREATE INDEX siniestro_tramo_rm_asig_2017_2024_fecha_idx
-  ON siniestro_tramo_rm_asignacion_2017_2024 (fecha);
-CREATE INDEX siniestro_tramo_rm_asig_2017_2024_clase_idx
-  ON siniestro_tramo_rm_asignacion_2017_2024 (clase_via_preliminar);
+CREATE INDEX siniestro_tramo_rm_asig_ml_tramo_idx
+  ON siniestro_tramo_rm_asignacion_ml (tramo_id);
+CREATE INDEX siniestro_tramo_rm_asig_ml_fecha_idx
+  ON siniestro_tramo_rm_asignacion_ml (fecha);
+CREATE INDEX siniestro_tramo_rm_asig_ml_clase_idx
+  ON siniestro_tramo_rm_asignacion_ml (clase_via_preliminar);
 
 DROP TABLE IF EXISTS fase3_tramo_mes_dataset_rm;
 
@@ -104,7 +105,7 @@ WITH mensual AS (
     SUM(a.severidad_peso_a)::int AS severidad_total,
     SUM(a.vulnerables_n)::int AS vulnerables_total,
     SUM(a.total_lesionados)::int AS lesionados_total
-  FROM siniestro_tramo_rm_asignacion_2017_2024 a
+  FROM siniestro_tramo_rm_asignacion_ml a
   WHERE a.distancia_m <= 30
   GROUP BY
     date_trunc('month', a.fecha)::date,
@@ -186,6 +187,10 @@ SELECT
   COALESCE(l.roll3_siniestros, 0.0) AS roll3_siniestros,
   COALESCE(l.roll3_severidad, 0.0) AS roll3_severidad,
   CASE
+    WHEN EXTRACT(YEAR FROM l.periodo)::int IN (2020, 2021) THEN 1
+    ELSE 0
+  END AS periodo_pandemia,
+  CASE
     WHEN l.periodo_prev IS NULL THEN NULL
     ELSE ((EXTRACT(YEAR FROM l.periodo)::int - EXTRACT(YEAR FROM l.periodo_prev)::int) * 12)
          + (EXTRACT(MONTH FROM l.periodo)::int - EXTRACT(MONTH FROM l.periodo_prev)::int)
@@ -193,7 +198,7 @@ SELECT
   COALESCE(e.e_norm, 0.0) AS e_norm,
   COALESCE(l.y_siniestros_next, 0) AS y_siniestros_next,
   COALESCE(l.y_severidad_next, 0) AS y_severidad_next,
-  'rm_2017_2024_ml_v1'::text AS version_dataset
+  'rm_2020_plus_ml_v2'::text AS version_dataset
 FROM lagged l
 LEFT JOIN indice_entorno_tramo_rm e
   ON e.tramo_id = l.tramo_id

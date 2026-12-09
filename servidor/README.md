@@ -314,18 +314,19 @@ Plantilla base (opcional, para futuras iteraciones):
 
 Objetivo:
 
-- Entrenar un modelo de riesgo dinamico por tramo con historial 2017-2024.
+- Entrenar un modelo de riesgo dinamico por tramo con historial georreferenciado disponible (actualmente 2020-2025).
 - Usar la base de Fase 1 (`red_vial_osm_rm_clasificada`, componente `E`, ventanas por tipo de dia/franja).
 
 Pipeline implementado:
 
 - `servidor/sql/018_fase3_dataset_ml_rm.sql`
-	- crea vista `siniestros_rm_2017_2024_base`
-	- crea asignacion `siniestro_tramo_rm_asignacion_2017_2024`
+	- crea vista `siniestros_rm_ml_base` (2020+)
+	- crea asignacion `siniestro_tramo_rm_asignacion_ml`
 	- crea dataset `fase3_tramo_mes_dataset_rm` con lags/rolling y target a mes siguiente
 - `servidor/scripts/entrenar_indice_dinamico_ml.py`
 	- entrena modelo `HistGradientBoostingRegressor(poisson)` con tuning temporal (v2)
-	- valida en 2024 (metricas MAE/RMSE y captura top-10)
+	- valida en el ultimo anio disponible (split temporal automatico)
+	- considera `periodo_pandemia` (2020-2021) con menor peso muestral
 	- guarda artefacto en `servidor/modelos/indice_dinamico_v2.joblib`
 	- publica scoring en tabla `indice_dinamico_tramo_mes_rm`
 - `servidor/scripts/ejecutar_fase3_ml.sh`
@@ -357,20 +358,22 @@ curl "http://127.0.0.1:8000/indice/dinamico?tipo_dia=laboral&franja_horaria=06_1
 
 Notas metodologicas:
 
-- Si en `public.siniestros` no existen anos 2017-2019, el pipeline usa el historial realmente disponible dentro de 2017-2024.
+- Si en `public.siniestros` no existen anos 2017-2019 georreferenciados, el pipeline usa el historial georreferenciado disponible (2020+).
+- El pipeline es compatible con datos nuevos: al cargar nuevos anios en `siniestros`, el dataset y la validacion temporal se actualizan automaticamente.
+- Para reducir sesgo por pandemia, 2020-2021 se mantienen en entrenamiento con `periodo_pandemia` y ponderacion reducida.
 - El indice dinamico queda normalizado por grupo (`periodo_objetivo`, `clase_via_preliminar`, `tipo_dia`, `franja_horaria`) para mantener comparabilidad operativa con la logica de niveles usada en Fase 1.
 
 Estado de cierre Fase 3 (v2, corrida 2026-12-09):
 
-- cobertura temporal efectiva del dataset: 2020-02 a 2024-12
-- filas dataset/score: 42824 / 42824
-- MAE 2024: 0.1737
-- RMSE 2024: 0.3137
+- cobertura temporal efectiva del dataset: 2020-02 a 2025-12 (segun datos cargados)
+- filas dataset/score: ver resumen `fase3_ml_resumen_YYYYMMDD_HHMMSS.txt`
+- MAE (eval anual): ver `fase3_ml_metricas_YYYYMMDD_HHMMSS.json`
+- RMSE (eval anual): ver `fase3_ml_metricas_YYYYMMDD_HHMMSS.json`
 - baseline lag-1 (MAE/RMSE): 0.4436 / 0.7112
-- mejora vs baseline: 60.85% (MAE) y 55.89% (RMSE)
-- captura top-10 2024: 0.1180 (lift ~1.18x sobre azar)
+- mejora vs baseline: ver metricas JSON
+- captura top-10 (eval anual): ver metricas JSON
 
 Alcance declarado:
 
-- Fase 3 queda cerrada como modelo dinamico operacional por tramo con datos georreferenciados 2020-2024.
+- Fase 3 queda cerrada como modelo dinamico operacional por tramo con datos georreferenciados 2020-2025.
 - La extension 2017-2019 requiere microdato georreferenciable (o proceso de geocodificacion documentado) para incorporacion completa al entrenamiento espacial.
