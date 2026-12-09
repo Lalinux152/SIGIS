@@ -1,10 +1,9 @@
 servidor/.venv/
 servidor/.env
-servidor/datos/*.csv
-servidor/datos/*.zip
-servidor/datos/*.url
-servidor/datos/*.parcial
+servidor/datos/
 __pycache__/
 *.pyc
 .pytest_cache/
 sigis-prueba.apk
+m2pgsql
+.vscode/tasks.json
