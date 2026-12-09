@@ -302,6 +302,10 @@ Archivos de este paso:
 
 ## Evidencia para informe (paso 4)
 
-Plantilla lista para completar y pegar en el informe:
+Documento final completado con resultados reales:
+
+- `servidor/docs/evidencia_fase1_20261209.md`
+
+Plantilla base (opcional, para futuras iteraciones):
 
 - `servidor/docs/plantilla_evidencia_fase1.md`
