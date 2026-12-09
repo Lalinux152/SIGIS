@@ -1,5 +1,6 @@
 """API de SIGIS: salud de PostGIS, siniestros y recorridos RED."""
 
+import json
 import os
 import threading
 from pathlib import Path
@@ -396,3 +397,378 @@ def red_ruta(
         return _paso("red", str(exc))
     except Exception as exc:
         return _paso("red", f"No pude armar el recorrido RED. {exc}")
+@app.get("/siniestros/resumen")
+def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025)) -> dict:
+    """Métricas rápidas para dashboard inicial."""
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '20s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS total,
+                           MIN(anio)::int AS desde,
+                           MAX(anio)::int AS hasta
+                    FROM siniestros
+                    WHERE (%s::int IS NULL OR anio = %s)
+                    """,
+                    (anio, anio),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                    "y servidor/scripts/cargar_siniestros.py.",
+                )
+
+            base = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT comuna,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                  AND comuna IS NOT NULL AND comuna <> ''
+                GROUP BY comuna
+                ORDER BY siniestros DESC
+                LIMIT 10
+                """,
+                (anio, anio),
+            )
+            top_comunas = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT to_char(date_trunc('month', fecha), 'YYYY-MM') AS mes,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                GROUP BY 1
+                ORDER BY 1
+                """,
+                (anio, anio),
+            )
+            serie_mensual = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT COALESCE(causa_nueva, causa, 'Sin causa') AS causa,
+                       COUNT(*)::int AS siniestros
+                FROM siniestros
+                WHERE (%s::int IS NULL OR anio = %s)
+                GROUP BY 1
+                ORDER BY siniestros DESC
+                LIMIT 10
+                """,
+                (anio, anio),
+            )
+            top_causas = cur.fetchall()
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Resumen para dashboard de siniestros.",
+                "filtros": {"anio": anio},
+                "total": base["total"],
+                "desde": base["desde"],
+                "hasta": base["hasta"],
+                "top_comunas": top_comunas,
+                "serie_mensual": serie_mensual,
+                "top_causas": top_causas,
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/indice")
+def indice_tramos(
+    tipo_dia: str = Query(default="laboral"),
+    franja_horaria: str = Query(default="06_11"),
+    nivel: str | None = Query(default=None),
+    oeste: float = -180,
+    sur: float = -85,
+    este: float = 180,
+    norte: float = 85,
+    limit: int = Query(default=5000, ge=1, le=20000),
+) -> dict:
+    """GeoJSON de tramos con indice de riesgo para una ventana temporal."""
+    tipo_dia = (tipo_dia or "").strip().lower()
+    franja_horaria = (franja_horaria or "").strip().lower()
+    nivel = _filtro_comuna(nivel)
+
+    alias_franja = {
+        "manana": "06_11",
+        "tarde": "12_17",
+        "noche": "18_21",
+        "madrugada": "22_05",
+        "06_11": "06_11",
+        "12_17": "12_17",
+        "18_21": "18_21",
+        "22_05": "22_05",
+    }
+    franja_codigo = alias_franja.get(franja_horaria)
+
+    niveles_validos = {"bajo", "medio", "moderado", "alto", "muy_alto"}
+    if nivel is not None and nivel.lower() not in niveles_validos:
+        return _paso(
+            "filtro",
+            "Nivel invalido. Usá: bajo, medio, moderado, alto o muy_alto.",
+        )
+    if tipo_dia not in {"laboral", "fin_semana"}:
+        return _paso("filtro", "tipo_dia invalido. Usá: laboral o fin_semana.")
+    if franja_codigo is None:
+        return _paso(
+            "filtro",
+            "franja_horaria invalida. Usá: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
+        )
+
+    oeste = _acotar(oeste, -180, 180)
+    este = _acotar(este, -180, 180)
+    sur = _acotar(sur, -85, 85)
+    norte = _acotar(norte, -85, 85)
+    if sur > norte:
+        sur, norte = norte, sur
+    cajas = _envelopes(oeste, sur, este, norte)
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '30s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS total
+                    FROM indice_tramo_ventana_rm
+                    WHERE tipo_dia = %s
+                      AND franja_horaria = %s
+                      AND (%s::text IS NULL OR nivel_4 = %s OR nivel_3 = %s)
+                    """,
+                                        (tipo_dia, franja_codigo, nivel, nivel, nivel),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla indice_tramo_ventana_rm. Ejecutá servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
+                )
+
+            total = cur.fetchone()["total"]
+
+            features: list[dict] = []
+            for caja in cajas:
+                cur.execute(
+                    """
+                    SELECT
+                        i.tramo_id,
+                        i.osm_way_id,
+                        i.highway,
+                        i.clase_via_preliminar,
+                        i.tipo_dia,
+                        i.franja_horaria,
+                        i.siniestros_n,
+                        i.indice_0_1,
+                        i.indice_0_100,
+                        i.nivel_4,
+                        i.nivel_3,
+                        ST_AsGeoJSON(v.geom)::text AS geom_json
+                    FROM indice_tramo_ventana_rm i
+                    JOIN red_vial_osm_rm_clasificada v
+                      ON v.id = i.tramo_id
+                    WHERE i.tipo_dia = %s
+                      AND i.franja_horaria = %s
+                      AND (%s::text IS NULL OR i.nivel_4 = %s OR i.nivel_3 = %s)
+                      AND v.geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                    ORDER BY i.indice_0_1 DESC
+                    LIMIT %s
+                    """,
+                    (
+                        tipo_dia,
+                        franja_codigo,
+                        nivel,
+                        nivel,
+                        nivel,
+                        caja[0],
+                        caja[1],
+                        caja[2],
+                        caja[3],
+                        limit,
+                    ),
+                )
+                for fila in cur.fetchall():
+                    geom_json = fila.pop("geom_json")
+                    if not geom_json:
+                        continue
+                    features.append(
+                        {
+                            "type": "Feature",
+                            "geometry": json.loads(geom_json),
+                            "properties": fila,
+                        }
+                    )
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Tramos con indice de riesgo por ventana temporal.",
+                "filtros": {
+                    "tipo_dia": tipo_dia,
+                    "franja_horaria": franja_codigo,
+                    "nivel": nivel,
+                    "limit": limit,
+                },
+                "total": total,
+                "devueltos": len(features),
+                "geojson": {"type": "FeatureCollection", "features": features},
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/indice/resumen")
+def indice_resumen(
+    tipo_dia: str = Query(default="laboral"),
+    franja_horaria: str = Query(default="06_11"),
+) -> dict:
+    """Resumen agregado del indice para dashboard."""
+    tipo_dia = (tipo_dia or "").strip().lower()
+    franja_horaria = (franja_horaria or "").strip().lower()
+
+    alias_franja = {
+        "manana": "06_11",
+        "tarde": "12_17",
+        "noche": "18_21",
+        "madrugada": "22_05",
+        "06_11": "06_11",
+        "12_17": "12_17",
+        "18_21": "18_21",
+        "22_05": "22_05",
+    }
+    franja_codigo = alias_franja.get(franja_horaria)
+
+    if tipo_dia not in {"laboral", "fin_semana"}:
+        return _paso("filtro", "tipo_dia invalido. Usá: laboral o fin_semana.")
+    if franja_codigo is None:
+        return _paso(
+            "filtro",
+            "franja_horaria invalida. Usá: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
+        )
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '30s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS total,
+                           ROUND(AVG(indice_0_1)::numeric, 4) AS promedio,
+                           ROUND(percentile_disc(0.5) WITHIN GROUP (ORDER BY indice_0_1)::numeric, 4) AS mediana,
+                           ROUND(MAX(indice_0_1)::numeric, 4) AS maximo
+                    FROM indice_tramo_ventana_rm
+                    WHERE tipo_dia = %s
+                      AND franja_horaria = %s
+                    """,
+                    (tipo_dia, franja_codigo),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta la tabla indice_tramo_ventana_rm. Ejecutá servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
+                )
+
+            base = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT nivel_4, COUNT(*)::int AS n
+                FROM indice_tramo_ventana_rm
+                WHERE tipo_dia = %s
+                  AND franja_horaria = %s
+                GROUP BY nivel_4
+                ORDER BY n DESC
+                """,
+                (tipo_dia, franja_codigo),
+            )
+            por_nivel_4 = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT nivel_3, COUNT(*)::int AS n
+                FROM indice_tramo_ventana_rm
+                WHERE tipo_dia = %s
+                  AND franja_horaria = %s
+                GROUP BY nivel_3
+                ORDER BY n DESC
+                """,
+                (tipo_dia, franja_codigo),
+            )
+            por_nivel_3 = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT clase_via_preliminar,
+                       COUNT(*)::int AS tramos,
+                       ROUND(AVG(indice_0_1)::numeric, 4) AS indice_promedio,
+                       ROUND(MAX(indice_0_1)::numeric, 4) AS indice_maximo
+                FROM indice_tramo_ventana_rm
+                WHERE tipo_dia = %s
+                  AND franja_horaria = %s
+                GROUP BY clase_via_preliminar
+                ORDER BY indice_promedio DESC
+                """,
+                (tipo_dia, franja_codigo),
+            )
+            por_clase = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT tramo_id,
+                       osm_way_id,
+                       highway,
+                       clase_via_preliminar,
+                       siniestros_n,
+                       indice_0_1,
+                       indice_0_100,
+                       nivel_4
+                FROM indice_tramo_ventana_rm
+                WHERE tipo_dia = %s
+                  AND franja_horaria = %s
+                ORDER BY indice_0_1 DESC
+                LIMIT 20
+                """,
+                (tipo_dia, franja_codigo),
+            )
+            top_tramos = cur.fetchall()
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Resumen del indice para dashboard.",
+                "filtros": {
+                    "tipo_dia": tipo_dia,
+                    "franja_horaria": franja_codigo,
+                },
+                "base": base,
+                "por_nivel_4": por_nivel_4,
+                "por_nivel_3": por_nivel_3,
+                "por_clase": por_clase,
+                "top_tramos": top_tramos,
+            }
+    finally:
+        conn.close()

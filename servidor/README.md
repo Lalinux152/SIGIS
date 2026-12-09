@@ -99,6 +99,42 @@ Parámetros:
 - `oeste`, `sur`, `este`, `norte`: límites de la vista
 - `zoom`: nivel 0..22
 
+## Endpoint de indice (ya implementado)
+
+### Tramos con indice por ventana temporal
+
+```bash
+curl "http://127.0.0.1:8000/indice?tipo_dia=laboral&franja_horaria=06_11&nivel=alto&oeste=-71.0&sur=-33.9&este=-70.3&norte=-33.2&limit=2000"
+```
+
+Parámetros:
+
+- `tipo_dia`: `laboral` o `fin_semana`
+- `franja_horaria`: `06_11`, `12_17`, `18_21`, `22_05`
+- También acepta alias: `manana`, `tarde`, `noche`, `madrugada`
+- `nivel` (opcional): `bajo`, `medio`, `moderado`, `alto`, `muy_alto`
+- `oeste`, `sur`, `este`, `norte`: bbox de consulta
+- `limit`: 1..20000
+
+Devuelve `FeatureCollection` de tramos (LineString/MultiLineString) con:
+
+- `indice_0_1`, `indice_0_100`
+- `nivel_4`, `nivel_3`
+- `clase_via_preliminar`, `siniestros_n`, etc.
+
+### Resumen del indice para dashboard
+
+```bash
+curl "http://127.0.0.1:8000/indice/resumen?tipo_dia=laboral&franja_horaria=06_11"
+```
+
+Devuelve:
+
+- base estadistica (`total`, `promedio`, `mediana`, `maximo`)
+- distribucion por `nivel_4` y `nivel_3`
+- resumen por clase de via (`por_clase`)
+- `top_tramos` (top 20 por indice)
+
 ## Red vial OSM (Region Metropolitana)
 
 Para construir el indice por segmento, primero hay que cargar la red vial de la RM.
@@ -132,3 +168,32 @@ Chequeo rapido:
 ```bash
 PGPASSWORD=sigis psql -h localhost -p 5432 -U sigis -d mapa -P pager=off -c "SELECT count(*) AS vias, min(length_m) AS min_m, max(length_m) AS max_m FROM red_vial_osm_rm;"
 ```
+
+## Estado Fase 1 (indice contextualizado)
+
+Implementado (ya hecho):
+
+- Base RM 2022-2025 preparada (excluye 2020-2021 para parametros base).
+- Red vial OSM RM cargada y clasificacion preliminar por clase de via.
+- Asignacion siniestro-tramo por vecino mas cercano con umbral operativo 30 m.
+- Features por tramo-ventana construidas (H/F/Vu base).
+- Multiplicadores `tau` por clase y ventana.
+- Parametros de normalizacion por clase (`p01/p99`) y versionado base.
+- Componente `E` (entorno) operacional por tramo, normalizado por clase.
+- Indice final por tramo-ventana en escala 0-1 con `H/F/Vu/E` y pesos por clase.
+- Niveles de riesgo para app (`nivel_4` y `nivel_3`).
+- Endpoint API `/indice` para consumo directo de frontend.
+
+Scripts/SQL involucrados:
+
+- `servidor/sql/003_base_fase1_rm.sql`
+- `servidor/sql/004_clasificar_red_vial_rm.sql`
+- `servidor/sql/005_asignar_siniestros_a_tramos_rm.sql`
+- `servidor/sql/006_asignacion_umbral_30m.sql`
+- `servidor/sql/007_features_tramo_ventana_rm.sql`
+- `servidor/sql/008_features_tramo_ventana_completo_rm.sql`
+- `servidor/sql/009_tau_clase_ventana_rm.sql`
+- `servidor/sql/010_parametros_normalizacion_rm.sql`
+- `servidor/sql/011_indice_final_tramo_ventana_rm.sql`
+- `servidor/sql/012_entorno_tramo_rm.sql`
+- `servidor/sql/013_indice_final_con_e_y_niveles_rm.sql`
