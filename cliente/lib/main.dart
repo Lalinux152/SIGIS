@@ -3,14 +3,24 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
 
-import 'rutas.dart';
-
 const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
+
+bool tokenMapboxValido(String token) {
+  if (token.isEmpty) {
+    return false;
+  }
+  if (!token.startsWith('pk.')) {
+    return false;
+  }
+  if (token.contains('TU_TOKEN') || token.contains('TOKEN_REAL')) {
+    return false;
+  }
+  return true;
+}
 
 String resolverApiBase() {
   if (_apiBaseDefinida.isNotEmpty) {
@@ -24,14 +34,18 @@ String resolverApiBase() {
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  if (accessToken.isNotEmpty) {
+  if (tokenMapboxValido(accessToken)) {
     MapboxOptions.setAccessToken(accessToken);
   }
   runApp(const SigisApp());
 }
 
 class Punto {
-  const Punto({required this.nombre, required this.lng, required this.lat});
+  const Punto({
+    required this.nombre,
+    required this.lng,
+    required this.lat,
+  });
 
   final String nombre;
   final double lng;
@@ -102,9 +116,7 @@ class Marcas {
   factory Marcas.fromJson(Map<String, dynamic> json) {
     final geojson = json['geojson'];
     if (geojson is! Map<String, dynamic>) {
-      throw const FormatException(
-        'La API no devolvió el GeoJSON de siniestros.',
-      );
+      throw const FormatException('La API no devolvió el GeoJSON de siniestros.');
     }
     return Marcas(
       total: (json['total'] as num?)?.toInt() ?? 0,
@@ -113,6 +125,61 @@ class Marcas {
       agrupados: json['agrupados'] == true,
       recorte: json['recorte'] == true,
       geojson: jsonEncode(geojson),
+    );
+  }
+}
+
+class ResumenIndice {
+  const ResumenIndice({
+    required this.total,
+    required this.promedio,
+    required this.maximo,
+    required this.muyAlto,
+    required this.alto,
+  });
+
+  final int total;
+  final double promedio;
+  final double maximo;
+  final int muyAlto;
+  final int alto;
+
+  factory ResumenIndice.fromJson(Map<String, dynamic> json) {
+    final base = json['base'];
+    if (base is! Map<String, dynamic>) {
+      throw const FormatException('La API no devolvió base de resumen del indice.');
+    }
+
+    double leerDouble(dynamic valor) {
+      if (valor is num) {
+        return valor.toDouble();
+      }
+      return double.tryParse(valor?.toString() ?? '') ?? 0;
+    }
+
+    var muyAlto = 0;
+    var alto = 0;
+    final niveles = json['por_nivel_4'];
+    if (niveles is List) {
+      for (final item in niveles) {
+        if (item is Map<String, dynamic>) {
+          final nivel = item['nivel_4']?.toString();
+          final n = (item['n'] as num?)?.toInt() ?? 0;
+          if (nivel == 'muy_alto') {
+            muyAlto = n;
+          } else if (nivel == 'alto') {
+            alto = n;
+          }
+        }
+      }
+    }
+
+    return ResumenIndice(
+      total: (base['total'] as num?)?.toInt() ?? 0,
+      promedio: leerDouble(base['promedio']),
+      maximo: leerDouble(base['maximo']),
+      muyAlto: muyAlto,
+      alto: alto,
     );
   }
 }
@@ -162,38 +229,28 @@ class _ConexionPageState extends State<ConexionPage> {
   Marcas? _marcas;
   String? _errorMarcas;
   bool _cargandoMarcas = false;
+  bool _modoIndice = false;
+  bool _cargandoIndice = false;
+  String? _errorIndice;
+  int? _indiceTotal;
+  int? _indiceDevueltos;
+  ResumenIndice? _resumenIndice;
+  String? _errorResumenIndice;
+  String _tipoDiaIndice = 'laboral';
+  String _franjaIndice = '06_11';
+  String? _seleccionTitulo;
+  String? _seleccionDetalle;
   MapboxMap? _mapa;
   GeoJsonSource? _fuente;
+  GeoJsonSource? _fuenteIndice;
+  String? _indiceGeojson;
   bool _estiloListo = false;
   bool _capasListas = false;
   Future<void>? _montaje;
   int _pedidoMarcas = 0;
+  int _pedidoIndice = 0;
   String? _vistaConsultada;
   Timer? _reintentoVista;
-  final _busqueda = TextEditingController();
-  Timer? _busquedaTimer;
-  bool _ignorarBusqueda = false;
-  int _pedidoBusqueda = 0;
-  int _pedidoRuta = 0;
-  List<Lugar> _sugerencias = const [];
-  bool _buscando = false;
-  String? _errorBusqueda;
-  bool _elegirOrigen = false;
-  Lugar? _origenManual;
-  Lugar? _origenGps;
-  Lugar? _destino;
-  Lugar? _origenRuta;
-  Ruta? _ruta;
-  PerfilRuta _perfil = PerfilRuta.auto;
-  bool _calculandoRuta = false;
-  bool _ubicando = false;
-  bool _verPasos = false;
-  String? _errorRuta;
-  String? _geojsonRuta;
-  GeoJsonSource? _fuenteRuta;
-  _MarcaElegida? _marca;
-
-  static const _geojsonVacio = '{"type":"FeatureCollection","features":[]}';
 
   @override
   void initState() {
@@ -201,14 +258,13 @@ class _ConexionPageState extends State<ConexionPage> {
     if (widget.autocomprobar) {
       _comprobar();
       _cargarSiniestros(mundo: true);
+      _cargarResumenIndice();
     }
   }
 
   @override
   void dispose() {
     _reintentoVista?.cancel();
-    _busquedaTimer?.cancel();
-    _busqueda.dispose();
     super.dispose();
   }
 
@@ -301,17 +357,13 @@ class _ConexionPageState extends State<ConexionPage> {
           'zoom': zoom.toString(),
         },
       );
-      final respuesta = await http
-          .get(uri)
-          .timeout(const Duration(seconds: 20));
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 20));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
       if (cuerpo['ok'] != true) {
-        throw FormatException(
-          cuerpo['detalle'] as String? ?? 'La API no pudo leer siniestros.',
-        );
+        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo leer siniestros.');
       }
       final marcas = Marcas.fromJson(cuerpo);
       if (!mounted || pedido != _pedidoMarcas) {
@@ -332,10 +384,129 @@ class _ConexionPageState extends State<ConexionPage> {
     }
   }
 
+  Future<void> _cargarIndice({bool mundo = false}) async {
+    final pedido = ++_pedidoIndice;
+    double oeste = -180;
+    double sur = -85;
+    double este = 180;
+    double norte = 85;
+    final mapa = _mapa;
+    if (!mundo && mapa != null) {
+      try {
+        final camara = await mapa.getCameraState();
+        final limites = await mapa.coordinateBoundsForCamera(
+          CameraOptions(
+            center: camara.center,
+            padding: camara.padding,
+            zoom: camara.zoom,
+            bearing: camara.bearing,
+            pitch: camara.pitch,
+          ),
+        );
+        if (!limites.infiniteBounds) {
+          oeste = limites.southwest.coordinates.lng.toDouble();
+          sur = limites.southwest.coordinates.lat.toDouble();
+          este = limites.northeast.coordinates.lng.toDouble();
+          norte = limites.northeast.coordinates.lat.toDouble();
+        }
+      } catch (error) {
+        if (!mounted || pedido != _pedidoIndice) {
+          return;
+        }
+        setState(() => _errorIndice = 'No pude leer la vista del mapa. $error');
+        return;
+      }
+    }
+    if (!mounted || pedido != _pedidoIndice) {
+      return;
+    }
+    setState(() {
+      _cargandoIndice = true;
+      _errorIndice = null;
+    });
+    try {
+      final uri = Uri.parse('$_apiBase/indice').replace(
+        queryParameters: {
+          'tipo_dia': _tipoDiaIndice,
+          'franja_horaria': _franjaIndice,
+          'oeste': oeste.toString(),
+          'sur': sur.toString(),
+          'este': este.toString(),
+          'norte': norte.toString(),
+          'limit': '4000',
+        },
+      );
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 20));
+      final cuerpo = jsonDecode(respuesta.body);
+      if (cuerpo is! Map<String, dynamic>) {
+        throw const FormatException('La API no devolvió un objeto JSON.');
+      }
+      if (cuerpo['ok'] != true) {
+        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo leer el indice.');
+      }
+      if (!mounted || pedido != _pedidoIndice) {
+        return;
+      }
+      setState(() {
+        _indiceTotal = (cuerpo['total'] as num?)?.toInt() ?? 0;
+        _indiceDevueltos = (cuerpo['devueltos'] as num?)?.toInt() ?? 0;
+        final geojson = cuerpo['geojson'];
+        _indiceGeojson = geojson is Map<String, dynamic>
+            ? jsonEncode(geojson)
+            : '{"type":"FeatureCollection","features":[]}';
+      });
+      await _aplicarIndice(_indiceGeojson!);
+    } catch (error) {
+      if (!mounted || pedido != _pedidoIndice) {
+        return;
+      }
+      setState(() => _errorIndice = 'No pude cargar el indice. $error');
+    } finally {
+      if (mounted && pedido == _pedidoIndice) {
+        setState(() => _cargandoIndice = false);
+      }
+    }
+  }
+
+  Future<void> _cargarResumenIndice() async {
+    setState(() {
+      _errorResumenIndice = null;
+    });
+    try {
+      final uri = Uri.parse('$_apiBase/indice/resumen').replace(
+        queryParameters: {
+          'tipo_dia': _tipoDiaIndice,
+          'franja_horaria': _franjaIndice,
+        },
+      );
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 12));
+      final cuerpo = jsonDecode(respuesta.body);
+      if (cuerpo is! Map<String, dynamic>) {
+        throw const FormatException('La API no devolvió un objeto JSON.');
+      }
+      if (cuerpo['ok'] != true) {
+        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo resumir el indice.');
+      }
+      if (!mounted) {
+        return;
+      }
+      setState(() => _resumenIndice = ResumenIndice.fromJson(cuerpo));
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _errorResumenIndice = 'No pude cargar resumen del indice. $error');
+    }
+  }
+
   void _programarVista() {
     _reintentoVista?.cancel();
     _reintentoVista = Timer(const Duration(milliseconds: 350), () {
-      _cargarSiniestros();
+      if (_modoIndice) {
+        _cargarIndice();
+      } else {
+        _cargarSiniestros();
+      }
     });
   }
 
@@ -356,8 +527,41 @@ class _ConexionPageState extends State<ConexionPage> {
       id: 'siniestros',
       data: '{"type":"FeatureCollection","features":[]}',
     );
+    final fuenteIndice = GeoJsonSource(
+      id: 'indice-tramos',
+      data: '{"type":"FeatureCollection","features":[]}',
+    );
     _fuente = fuente;
+    _fuenteIndice = fuenteIndice;
     await mapa.addSource(fuente);
+    await mapa.addSource(fuenteIndice);
+    await mapa.addLayer(
+      LineLayer(
+        id: 'indice-tramos-lineas',
+        sourceId: 'indice-tramos',
+        lineOpacity: 0.85,
+        lineColorExpression: const [
+          'match',
+          ['get', 'nivel_4'],
+          'muy_alto',
+          '#7F1D1D',
+          'alto',
+          '#B45309',
+          'moderado',
+          '#CA8A04',
+          '#1F2937',
+        ],
+        lineWidthExpression: const [
+          'interpolate',
+          ['linear'],
+          ['to-number', ['get', 'indice_0_1']],
+          0,
+          1.0,
+          1,
+          4.5,
+        ],
+      ),
+    );
     await mapa.addLayer(
       CircleLayer(
         id: 'siniestros-grupos',
@@ -401,10 +605,7 @@ class _ConexionPageState extends State<ConexionPage> {
           'case',
           [
             '>',
-            [
-              'to-number',
-              ['get', 'fallecidos'],
-            ],
+            ['to-number', ['get', 'fallecidos']],
             0,
           ],
           '#B91C1C',
@@ -432,75 +633,30 @@ class _ConexionPageState extends State<ConexionPage> {
     );
     mapa.addInteraction(
       TapInteraction(
+        FeaturesetDescriptor(layerId: 'indice-tramos-lineas'),
+        (feature, _) => _elegirIndice(feature.properties),
+        radius: 16,
+      ),
+    );
+    mapa.addInteraction(
+      TapInteraction(
         FeaturesetDescriptor(layerId: 'siniestros-grupos'),
-        (feature, _) => _elegir(feature),
+        (feature, _) => _elegir(feature.properties),
         radius: 16,
       ),
     );
     mapa.addInteraction(
       TapInteraction(
         FeaturesetDescriptor(layerId: 'siniestros-puntos'),
-        (feature, _) => _elegir(feature),
+        (feature, _) => _elegir(feature.properties),
         radius: 16,
       ),
     );
     mapa.addInteraction(
       TapInteraction(
         FeaturesetDescriptor(layerId: 'siniestros-cuentas'),
-        (feature, _) => _elegir(feature),
+        (feature, _) => _elegir(feature.properties),
         radius: 16,
-      ),
-    );
-    final fuenteRuta = GeoJsonSource(id: 'ruta', data: _geojsonVacio);
-    _fuenteRuta = fuenteRuta;
-    await mapa.addSource(fuenteRuta);
-    await mapa.addLayer(
-      LineLayer(
-        id: 'ruta-trazo',
-        sourceId: 'ruta',
-        filter: const [
-          '==',
-          ['geometry-type'],
-          'LineString',
-        ],
-        lineCap: LineCap.ROUND,
-        lineJoin: LineJoin.ROUND,
-        lineColorExpression: const [
-          'match',
-          ['get', 'modo'],
-          'red',
-          '#C8102E',
-          '#2563EB',
-        ],
-        lineWidth: 5,
-        lineOpacity: 0.95,
-      ),
-    );
-    await mapa.addLayer(
-      CircleLayer(
-        id: 'ruta-puntos',
-        sourceId: 'ruta',
-        filter: const [
-          '==',
-          ['geometry-type'],
-          'Point',
-        ],
-        circleRadiusExpression: const [
-          'match',
-          ['get', 'rol'],
-          'destino',
-          8,
-          6,
-        ],
-        circleStrokeWidth: 2,
-        circleStrokeColor: 0xFFFFFFFF,
-        circleColorExpression: const [
-          'match',
-          ['get', 'rol'],
-          'destino',
-          '#DC2626',
-          '#2563EB',
-        ],
       ),
     );
   }
@@ -508,434 +664,41 @@ class _ConexionPageState extends State<ConexionPage> {
   Future<void> _aplicarMarcas(String geojson) async {
     await _asegurarCapas();
     await _fuente?.updateGeoJSON(geojson);
+    if (!_modoIndice) {
+      await _fuenteIndice?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    }
   }
 
-  void _elegir(TypedFeaturesetFeature<FeaturesetDescriptor> feature) {
+  Future<void> _aplicarIndice(String geojson) async {
+    await _asegurarCapas();
+    await _fuenteIndice?.updateGeoJSON(geojson);
+    if (_modoIndice) {
+      await _fuente?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    }
+  }
+
+  void _elegir(Map<String, Object?> propiedades) {
     if (!mounted) {
       return;
     }
-    final propiedades = feature.properties;
-    final coordenada =
-        coordenadaDeNumeros(propiedades['lng'], propiedades['lat']) ??
-        coordenadaDeGeometria(feature.geometry);
-    final titulo = propiedades['titulo']?.toString() ?? 'Siniestro';
-    final detalle = propiedades['detalle']?.toString() ?? '';
-    final direccion = propiedades['direccion']?.toString().trim() ?? '';
     setState(() {
-      _marca = _MarcaElegida(
-        titulo: titulo,
-        detalle: detalle,
-        agrupada: propiedades['agrupado'] == true,
-        lugar: coordenada == null
-            ? null
-            : Lugar(
-                nombre: direccion.isNotEmpty ? direccion : titulo,
-                detalle: detalle,
-                lng: coordenada.lng,
-                lat: coordenada.lat,
-              ),
-      );
+      _seleccionTitulo = propiedades['titulo']?.toString() ?? 'Siniestro';
+      _seleccionDetalle = propiedades['detalle']?.toString() ?? '';
     });
   }
 
-  void _ponerTexto(String texto) {
-    _busquedaTimer?.cancel();
-    _ignorarBusqueda = true;
-    _busqueda.value = TextEditingValue(
-      text: texto,
-      selection: TextSelection.collapsed(offset: texto.length),
-    );
-    _ignorarBusqueda = false;
-  }
-
-  void _programarBusqueda(String texto) {
-    if (_ignorarBusqueda) {
+  void _elegirIndice(Map<String, Object?> propiedades) {
+    if (!mounted) {
       return;
     }
-    _busquedaTimer?.cancel();
-    final consulta = texto.trim();
+    final indice = propiedades['indice_0_100']?.toString() ?? '-';
+    final nivel = propiedades['nivel_4']?.toString() ?? 'sin nivel';
+    final clase = propiedades['clase_via_preliminar']?.toString() ?? 'sin clase';
+    final siniestros = propiedades['siniestros_n']?.toString() ?? '0';
     setState(() {
-      if (consulta.length < 3) {
-        _sugerencias = const [];
-        _errorBusqueda = null;
-      }
+      _seleccionTitulo = 'Indice $indice · $nivel';
+      _seleccionDetalle = 'Clase $clase · siniestros $siniestros';
     });
-    if (consulta.length < 3) {
-      return;
-    }
-    _busquedaTimer = Timer(const Duration(milliseconds: 400), () {
-      _buscar(consulta);
-    });
-  }
-
-  Future<void> _buscar(String consulta) async {
-    final pedido = ++_pedidoBusqueda;
-    setState(() {
-      _buscando = true;
-      _errorBusqueda = null;
-    });
-    try {
-      final cerca = _origenGps ?? _origenManual;
-      final lugares = await buscarLugares(
-        token: accessToken,
-        consulta: consulta,
-        cercaLng: cerca?.lng,
-        cercaLat: cerca?.lat,
-      );
-      if (!mounted || pedido != _pedidoBusqueda) {
-        return;
-      }
-      setState(() {
-        _sugerencias = lugares;
-        _errorBusqueda = lugares.isEmpty ? 'No encontré esa dirección.' : null;
-      });
-    } on FalloLugar catch (error) {
-      if (!mounted || pedido != _pedidoBusqueda) {
-        return;
-      }
-      setState(() {
-        _sugerencias = const [];
-        _errorBusqueda = error.mensaje;
-      });
-    } catch (error) {
-      if (!mounted || pedido != _pedidoBusqueda) {
-        return;
-      }
-      setState(() {
-        _sugerencias = const [];
-        _errorBusqueda = 'No pude buscar direcciones. $error';
-      });
-    } finally {
-      if (mounted && pedido == _pedidoBusqueda) {
-        setState(() => _buscando = false);
-      }
-    }
-  }
-
-  Future<void> _enviarBusqueda(String texto) async {
-    if (_sugerencias.isNotEmpty) {
-      await _elegirSugerencia(_sugerencias.first);
-      return;
-    }
-    final consulta = texto.trim();
-    if (consulta.length < 3) {
-      return;
-    }
-    _busquedaTimer?.cancel();
-    await _buscar(consulta);
-    if (!mounted || _sugerencias.isEmpty) {
-      return;
-    }
-    await _elegirSugerencia(_sugerencias.first);
-  }
-
-  Future<void> _elegirSugerencia(Lugar lugar) async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    if (_elegirOrigen) {
-      _ponerTexto(_destino?.nombre ?? '');
-      setState(() {
-        _origenManual = lugar;
-        _elegirOrigen = false;
-        _sugerencias = const [];
-        _errorBusqueda = null;
-      });
-      if (_destino != null) {
-        await _trazar();
-      }
-      return;
-    }
-    await _fijarDestino(lugar);
-  }
-
-  Future<void> _fijarDestino(Lugar lugar) async {
-    _ponerTexto(lugar.nombre);
-    setState(() {
-      _destino = lugar;
-      _sugerencias = const [];
-      _errorBusqueda = null;
-      _elegirOrigen = false;
-      _verPasos = false;
-    });
-    await _trazar();
-  }
-
-  Future<Lugar> _leerUbicacion() async {
-    try {
-      var servicioActivo = true;
-      try {
-        servicioActivo = await geo.Geolocator.isLocationServiceEnabled();
-      } catch (_) {}
-      if (!servicioActivo) {
-        throw FalloLugar(
-          'Activá la ubicación del dispositivo para saber desde dónde salir.',
-        );
-      }
-      var permiso = await geo.Geolocator.checkPermission();
-      if (permiso == geo.LocationPermission.denied) {
-        permiso = await geo.Geolocator.requestPermission();
-      }
-      if (permiso == geo.LocationPermission.denied) {
-        throw FalloLugar(
-          'Necesito permiso de ubicación para calcular la ruta desde donde estás.',
-        );
-      }
-      if (permiso == geo.LocationPermission.deniedForever) {
-        throw FalloLugar(
-          'La ubicación está bloqueada. Habilitala en los permisos del navegador o de la app.',
-        );
-      }
-      final posicion = await geo.Geolocator.getCurrentPosition(
-        locationSettings: const geo.LocationSettings(
-          accuracy: geo.LocationAccuracy.high,
-          timeLimit: Duration(seconds: 12),
-        ),
-      );
-      return Lugar(
-        nombre: 'Tu ubicación',
-        detalle: '',
-        lng: posicion.longitude,
-        lat: posicion.latitude,
-        esAqui: true,
-      );
-    } on FalloLugar {
-      rethrow;
-    } on TimeoutException {
-      throw FalloLugar('La ubicación tardó demasiado. Probá de nuevo.');
-    } catch (error) {
-      throw FalloLugar('No pude leer la ubicación. $error');
-    }
-  }
-
-  Future<Lugar> _reconocer(Lugar aqui) async {
-    try {
-      final lugares = await buscarLugares(
-        token: accessToken,
-        consulta: '${aqui.lng},${aqui.lat}',
-        inverso: true,
-      );
-      if (lugares.isEmpty) {
-        return aqui;
-      }
-      final primero = lugares.first;
-      final direccion = primero.detalle.isNotEmpty
-          ? primero.detalle
-          : primero.nombre;
-      return Lugar(
-        nombre: direccion,
-        detalle: 'Tu ubicación',
-        lng: aqui.lng,
-        lat: aqui.lat,
-        esAqui: true,
-      );
-    } catch (_) {
-      return aqui;
-    }
-  }
-
-  Future<Lugar> _ubicacionReconocida() async {
-    final aqui = await _leerUbicacion();
-    final reconocida = await _reconocer(aqui);
-    if (mounted) {
-      setState(() => _origenGps = reconocida);
-    }
-    await _mostrarPuck();
-    return reconocida;
-  }
-
-  Future<void> _mostrarPuck() async {
-    final mapa = _mapa;
-    if (mapa == null) {
-      return;
-    }
-    try {
-      await mapa.location.updateSettings(
-        LocationComponentSettings(enabled: true, pulsingEnabled: true),
-      );
-    } catch (_) {}
-  }
-
-  Future<Lugar> _resolverOrigen() async {
-    final manual = _origenManual;
-    if (manual != null) {
-      return manual;
-    }
-    final conocida = _origenGps;
-    if (conocida != null) {
-      return conocida;
-    }
-    return _ubicacionReconocida();
-  }
-
-  Future<void> _irAMiUbicacion() async {
-    setState(() {
-      _ubicando = true;
-      _errorRuta = null;
-    });
-    try {
-      final aqui = await _ubicacionReconocida();
-      if (!mounted) {
-        return;
-      }
-      if (_destino != null && _origenManual == null) {
-        await _trazar();
-      } else {
-        await _volar(aqui.lng, aqui.lat, 15);
-      }
-    } on FalloLugar catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() => _errorRuta = error.mensaje);
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() => _errorRuta = 'No pude leer la ubicación. $error');
-    } finally {
-      if (mounted) {
-        setState(() => _ubicando = false);
-      }
-    }
-  }
-
-  Future<void> _trazar() async {
-    final destino = _destino;
-    if (destino == null) {
-      return;
-    }
-    final pedido = ++_pedidoRuta;
-    final perfil = _perfil;
-    setState(() {
-      _calculandoRuta = true;
-      _errorRuta = null;
-    });
-    try {
-      final origen = await _resolverOrigen();
-      if (!mounted || pedido != _pedidoRuta) {
-        return;
-      }
-      final ruta = await calcularRuta(
-        token: accessToken,
-        origen: origen,
-        destino: destino,
-        perfil: perfil,
-        apiBase: _apiBase,
-      );
-      if (!mounted || pedido != _pedidoRuta) {
-        return;
-      }
-      setState(() {
-        _origenRuta = origen;
-        _ruta = ruta;
-      });
-      await _dibujarRuta(ruta, origen, destino);
-      if (!mounted || pedido != _pedidoRuta) {
-        return;
-      }
-      await _encuadrarRuta(ruta, destino);
-    } on FalloLugar catch (error) {
-      if (!mounted || pedido != _pedidoRuta) {
-        return;
-      }
-      setState(() => _errorRuta = error.mensaje);
-    } catch (error) {
-      if (!mounted || pedido != _pedidoRuta) {
-        return;
-      }
-      setState(() => _errorRuta = 'No pude calcular la ruta. $error');
-    } finally {
-      if (mounted && pedido == _pedidoRuta) {
-        setState(() => _calculandoRuta = false);
-      }
-    }
-  }
-
-  Future<void> _dibujarRuta(Ruta ruta, Lugar origen, Lugar destino) async {
-    final geojson = geojsonDeRuta(ruta: ruta, origen: origen, destino: destino);
-    _geojsonRuta = geojson;
-    await _aplicarRuta(geojson);
-  }
-
-  Future<void> _aplicarRuta(String geojson) async {
-    await _asegurarCapas();
-    await _fuenteRuta?.updateGeoJSON(geojson);
-  }
-
-  Future<void> _encuadrarRuta(Ruta ruta, Lugar destino) async {
-    final mapa = _mapa;
-    if (mapa == null || ruta.coordenadas.isEmpty) {
-      return;
-    }
-    var minLng = ruta.coordenadas.first[0];
-    var maxLng = minLng;
-    var minLat = ruta.coordenadas.first[1];
-    var maxLat = minLat;
-    for (final par in ruta.coordenadas) {
-      final lng = par[0];
-      final lat = par[1];
-      if (lng < minLng) minLng = lng;
-      if (lng > maxLng) maxLng = lng;
-      if (lat < minLat) minLat = lat;
-      if (lat > maxLat) maxLat = lat;
-    }
-    if (maxLng - minLng < 0.0004) {
-      minLng -= 0.002;
-      maxLng += 0.002;
-    }
-    if (maxLat - minLat < 0.0004) {
-      minLat -= 0.002;
-      maxLat += 0.002;
-    }
-    try {
-      final camara = await mapa.cameraForCoordinateBounds(
-        CoordinateBounds(
-          southwest: Point(coordinates: Position(minLng, minLat)),
-          northeast: Point(coordinates: Position(maxLng, maxLat)),
-          infiniteBounds: false,
-        ),
-        MbxEdgeInsets(top: 220, left: 48, bottom: 280, right: 48),
-        null,
-        null,
-        16,
-        null,
-      );
-      await mapa.flyTo(camara, MapAnimationOptions(duration: 900));
-    } catch (_) {
-      await _volar(destino.lng, destino.lat, 14);
-    }
-  }
-
-  Future<void> _quitarRuta() async {
-    _pedidoRuta++;
-    _pedidoBusqueda++;
-    _ponerTexto('');
-    setState(() {
-      _destino = null;
-      _origenManual = null;
-      _origenRuta = null;
-      _ruta = null;
-      _errorRuta = null;
-      _errorBusqueda = null;
-      _verPasos = false;
-      _sugerencias = const [];
-      _elegirOrigen = false;
-      _calculandoRuta = false;
-      _geojsonRuta = _geojsonVacio;
-    });
-    await _fuenteRuta?.updateGeoJSON(_geojsonVacio);
-  }
-
-  void _borrarBusqueda() {
-    if (_elegirOrigen) {
-      setState(() {
-        _elegirOrigen = false;
-        _sugerencias = const [];
-        _errorBusqueda = null;
-      });
-      _ponerTexto(_destino?.nombre ?? '');
-      return;
-    }
-    _quitarRuta();
   }
 
   Future<void> _volar(double lng, double lat, double zoom) async {
@@ -956,21 +719,24 @@ class _ConexionPageState extends State<ConexionPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('SIGIS')),
-      body: accessToken.isEmpty ? _sinMapa() : _conMapa(),
+      body: tokenMapboxValido(accessToken) ? _conMapa() : _sinMapa(),
     );
   }
 
   Widget _sinMapa() {
+    final texto = accessToken.isEmpty
+        ? 'La API se puede probar igual. Para ver el mapa mundi, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.'
+        : 'El token de Mapbox parece de ejemplo o inválido. Reemplazá ACCESS_TOKEN por uno real (pk...) y relanza flutter run.';
     return Column(
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
           child: _tarjeta(),
         ),
-        const Expanded(
+        Expanded(
           child: _Aviso(
-            titulo: 'Falta el token de Mapbox',
-            texto: 'La API se puede probar igual. Para ver el mapa mundi, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.',
+            titulo: 'Token de Mapbox no válido',
+            texto: texto,
           ),
         ),
       ],
@@ -985,16 +751,14 @@ class _ConexionPageState extends State<ConexionPage> {
           left: 12,
           right: 12,
           top: 12,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _tarjeta(compacto: true),
-              const SizedBox(height: 8),
-              _buscador(),
-            ],
-          ),
+          child: _tarjeta(compacto: true),
         ),
-        Positioned(left: 12, right: 12, bottom: 12, child: _barraMarcas()),
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 12,
+          child: _barraMarcas(),
+        ),
       ],
     );
   }
@@ -1007,15 +771,20 @@ class _ConexionPageState extends State<ConexionPage> {
       onMapCreated: (mapa) => _mapa = mapa,
       onStyleLoadedListener: (_) {
         _estiloListo = true;
-        final geojson = _marcas?.geojson;
-        if (geojson != null) {
-          _aplicarMarcas(geojson);
+        if (_modoIndice) {
+          final geojsonIndice = _indiceGeojson;
+          if (geojsonIndice != null) {
+            _aplicarIndice(geojsonIndice);
+          } else {
+            _asegurarCapas();
+          }
         } else {
-          _asegurarCapas();
-        }
-        final ruta = _geojsonRuta;
-        if (ruta != null) {
-          _aplicarRuta(ruta);
+          final geojson = _marcas?.geojson;
+          if (geojson != null) {
+            _aplicarMarcas(geojson);
+          } else {
+            _asegurarCapas();
+          }
         }
       },
       onMapIdleListener: (_) => _programarVista(),
@@ -1041,379 +810,152 @@ class _ConexionPageState extends State<ConexionPage> {
         _comprobar();
         _vistaConsultada = null;
         _cargarSiniestros();
+        _cargarIndice();
+        _cargarResumenIndice();
       },
-    );
-  }
-
-  Widget _buscador() {
-    final scheme = Theme.of(context).colorScheme;
-    return Material(
-      elevation: 3,
-      borderRadius: BorderRadius.circular(16),
-      color: scheme.surface,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (_elegirOrigen)
-              Row(
-                children: [
-                  const Expanded(child: Text('Elegí la dirección de origen')),
-                  TextButton(
-                    onPressed: _borrarBusqueda,
-                    child: const Text('Cancelar'),
-                  ),
-                ],
-              ),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _busqueda,
-                    textInputAction: TextInputAction.search,
-                    decoration: InputDecoration(
-                      hintText: _elegirOrigen
-                          ? 'Dirección de origen'
-                          : 'Buscar dirección o lugar',
-                      prefixIcon: const Icon(Icons.search),
-                      suffixIcon: _busqueda.text.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Borrar',
-                              onPressed: _borrarBusqueda,
-                              icon: const Icon(Icons.close),
-                            ),
-                      border: InputBorder.none,
-                      isDense: true,
-                    ),
-                    onChanged: _programarBusqueda,
-                    onSubmitted: _enviarBusqueda,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Mi ubicación',
-                  onPressed: _ubicando ? null : _irAMiUbicacion,
-                  icon: _ubicando
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.my_location),
-                ),
-              ],
-            ),
-            if (_buscando)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-            if (_sugerencias.isNotEmpty)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 240),
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  primary: false,
-                  itemCount: _sugerencias.length,
-                  itemBuilder: (context, indice) {
-                    final lugar = _sugerencias[indice];
-                    final subtitulo =
-                        lugar.detalle.isEmpty || lugar.detalle == lugar.nombre
-                        ? null
-                        : lugar.detalle;
-                    return ListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                      title: Text(lugar.nombre),
-                      subtitle: subtitulo == null
-                          ? null
-                          : Text(
-                              subtitulo,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                      onTap: () => _elegirSugerencia(lugar),
-                    );
-                  },
-                ),
-              ),
-            if (_errorBusqueda != null ||
-                (_destino == null && _errorRuta != null))
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: Text(
-                  _errorBusqueda ?? _errorRuta!,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.error),
-                ),
-              ),
-          ],
-        ),
-      ),
     );
   }
 
   Widget _barraMarcas() {
     final marcas = _marcas;
+    final resumenIndice = _resumenIndice;
     final scheme = Theme.of(context).colorScheme;
-    final marca = _marca;
-    final texto =
-        _errorMarcas ??
+    final texto = _modoIndice
+      ? (_errorIndice ??
+        (_indiceTotal == null
+          ? 'Esperando datos de indice.'
+          : '${_miles(_indiceTotal!)} tramos en ventana. ${_miles(_indiceDevueltos ?? 0)} tramos consultados en esta vista.'))
+      : (_errorMarcas ??
         (marcas == null
-            ? 'Esperando las ubicaciones de siniestros.'
-            : marcas.agrupados
-            ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas en esta vista.'
-            : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.');
-    final ayuda = marcas == null
-        ? null
-        : marcas.agrupados
-        ? 'Cada círculo naranja agrupa siniestros de esa zona. Acercá el mapa para verlos uno por uno.'
-        : marcas.recorte
-        ? 'Hay más siniestros que los dibujados. Acercá un poco más.'
-        : 'El punto rojo tiene fallecidos. El verde oscuro no.';
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.46,
-      ),
-      child: Material(
-        elevation: 3,
-        borderRadius: BorderRadius.circular(16),
-        color: scheme.surface,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (_destino != null) ...[
-                _resumenRuta(),
-                const Divider(height: 16),
+          ? 'Esperando las ubicaciones de siniestros.'
+          : marcas.agrupados
+          ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas en esta vista.'
+          : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.'));
+    final ayuda = _modoIndice
+      ? 'Modo indice conectado a /indice y /indice/resumen.'
+      : (marcas == null
+          ? null
+          : marcas.agrupados
+          ? 'Cada círculo naranja agrupa siniestros de esa zona. Acercá el mapa para verlos uno por uno.'
+          : marcas.recorte
+          ? 'Hay más siniestros que los dibujados. Acercá un poco más.'
+          : 'El punto rojo tiene fallecidos. El verde oscuro no.');
+    return Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(16),
+      color: scheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if ((_modoIndice && _cargandoIndice) || (!_modoIndice && _cargandoMarcas))
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  Icon(Icons.place, size: 18, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(child: Text(texto)),
               ],
-              Row(
-                children: [
-                  if (_cargandoMarcas)
-                    const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  else
-                    Icon(Icons.place, size: 18, color: scheme.primary),
-                  const SizedBox(width: 8),
-                  Expanded(child: Text(texto)),
-                ],
-              ),
-              if (ayuda != null) ...[
-                const SizedBox(height: 4),
-                Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
-              ],
-              if (marca != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  marca.titulo,
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-                if (marca.detalle.isNotEmpty) Text(marca.detalle),
-              ],
-              const SizedBox(height: 8),
+            ),
+            if (ayuda != null) ...[
+              const SizedBox(height: 4),
+              Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
+            ],
+            if (_modoIndice && resumenIndice != null) ...[
+              const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  OutlinedButton(
-                    onPressed: () => _volar(0, 15, 1.1),
-                    child: const Text('Mapa mundi'),
-                  ),
-                  FilledButton(
-                    onPressed: () => _volar(-70.6, -37.5, 4.2),
-                    child: const Text('Ver siniestros'),
-                  ),
-                  if (marca?.lugar != null)
-                    FilledButton.icon(
-                      onPressed: _calculandoRuta
-                          ? null
-                          : () => _fijarDestino(marca!.lugar!),
-                      icon: const Icon(Icons.directions),
-                      label: Text(
-                        marca!.agrupada ? 'Ir a esta zona' : 'Cómo llegar',
-                      ),
-                    ),
+                  Chip(label: Text('Prom ${(resumenIndice.promedio * 100).toStringAsFixed(1)}')),
+                  Chip(label: Text('Max ${(resumenIndice.maximo * 100).toStringAsFixed(1)}')),
+                  Chip(label: Text('Muy alto ${_miles(resumenIndice.muyAlto)}')),
+                  Chip(label: Text('Alto ${_miles(resumenIndice.alto)}')),
                 ],
               ),
             ],
-          ),
+            if (_modoIndice && _errorResumenIndice != null) ...[
+              const SizedBox(height: 4),
+              Text(_errorResumenIndice!, style: Theme.of(context).textTheme.bodySmall),
+            ],
+            if (_seleccionTitulo != null) ...[
+              const SizedBox(height: 8),
+              Text(_seleccionTitulo!, style: Theme.of(context).textTheme.titleSmall),
+              if (_seleccionDetalle != null && _seleccionDetalle!.isNotEmpty)
+                Text(_seleccionDetalle!),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  label: Text(_modoIndice ? 'Modo indice' : 'Modo siniestros'),
+                  selected: _modoIndice,
+                  onSelected: (activo) {
+                    setState(() {
+                      _modoIndice = activo;
+                    });
+                    if (activo) {
+                      _cargarIndice();
+                      _cargarResumenIndice();
+                    } else {
+                      _cargarSiniestros();
+                    }
+                  },
+                ),
+                if (_modoIndice)
+                  ChoiceChip(
+                    label: Text(_tipoDiaIndice == 'laboral' ? 'Laboral' : 'Fin semana'),
+                    selected: true,
+                    onSelected: (_) {
+                      setState(() {
+                        _tipoDiaIndice = _tipoDiaIndice == 'laboral' ? 'fin_semana' : 'laboral';
+                      });
+                      _cargarIndice();
+                      _cargarResumenIndice();
+                    },
+                  ),
+                if (_modoIndice)
+                  PopupMenuButton<String>(
+                    initialValue: _franjaIndice,
+                    onSelected: (valor) {
+                      setState(() {
+                        _franjaIndice = valor;
+                      });
+                      _cargarIndice();
+                      _cargarResumenIndice();
+                    },
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(value: '06_11', child: Text('Franja 06_11 (manana)')),
+                      PopupMenuItem(value: '12_17', child: Text('Franja 12_17 (tarde)')),
+                      PopupMenuItem(value: '18_21', child: Text('Franja 18_21 (noche)')),
+                      PopupMenuItem(value: '22_05', child: Text('Franja 22_05 (madrugada)')),
+                    ],
+                    child: Chip(label: Text('Franja $_franjaIndice')),
+                  ),
+                OutlinedButton(
+                  onPressed: () => _volar(0, 15, 1.1),
+                  child: const Text('Mapa mundi'),
+                ),
+                FilledButton(
+                  onPressed: () => _volar(-70.67, -33.45, 10.2),
+                  child: Text(_modoIndice ? 'Ver RM' : 'Ver siniestros'),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
   }
-
-  String? _aclaracion(Lugar lugar) {
-    if (lugar.esAqui) {
-      return lugar.nombre == 'Tu ubicación' ? null : lugar.nombre;
-    }
-    if (lugar.detalle.isEmpty || lugar.detalle == lugar.nombre) {
-      return null;
-    }
-    return lugar.detalle;
-  }
-
-  Widget _resumenRuta() {
-    final scheme = Theme.of(context).colorScheme;
-    final ruta = _ruta;
-    final origen = _origenRuta ?? _origenManual ?? _origenGps;
-    final destino = _destino;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (ruta != null) ...[
-          Text(
-            '${textoDuracion(ruta.duracionSegundos)} · ${textoDistancia(ruta.distanciaMetros)}',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          if (ruta.nota != null)
-            Text(ruta.nota!, style: Theme.of(context).textTheme.bodySmall),
-        ] else if (_calculandoRuta)
-          Text(
-            _perfil == PerfilRuta.bus
-                ? 'Buscando un recorrido RED…'
-                : 'Calculando el camino…',
-          )
-        else
-          Text('Ruta', style: Theme.of(context).textTheme.titleMedium),
-        if (origen != null) ...[
-          const SizedBox(height: 6),
-          Text(origen.esAqui ? 'Desde tu ubicación' : 'Desde ${origen.nombre}'),
-          if (_aclaracion(origen) != null)
-            Text(
-              _aclaracion(origen)!,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-        ],
-        if (destino != null) ...[
-          const SizedBox(height: 2),
-          Text('Hasta ${destino.nombre}'),
-          if (_aclaracion(destino) != null)
-            Text(
-              _aclaracion(destino)!,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-        ],
-        if (_errorRuta != null) ...[
-          const SizedBox(height: 6),
-          Text(
-            _errorRuta!,
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: scheme.error),
-          ),
-        ],
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final perfil in PerfilRuta.values)
-              ChoiceChip(
-                label: Text(perfil.etiqueta),
-                selected: _perfil == perfil,
-                onSelected: _calculandoRuta
-                    ? null
-                    : (elegido) {
-                        if (!elegido || _perfil == perfil) {
-                          return;
-                        }
-                        setState(() => _perfil = perfil);
-                        _trazar();
-                      },
-              ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Wrap(
-          spacing: 8,
-          children: [
-            TextButton(
-              onPressed: () {
-                setState(() {
-                  _elegirOrigen = true;
-                  _sugerencias = const [];
-                  _errorBusqueda = null;
-                });
-                _ponerTexto('');
-              },
-              child: const Text('Cambiar origen'),
-            ),
-            if (_origenManual != null)
-              TextButton(
-                onPressed: _calculandoRuta
-                    ? null
-                    : () {
-                        setState(() => _origenManual = null);
-                        _trazar();
-                      },
-                child: const Text('Usar mi ubicación'),
-              ),
-            if (ruta != null)
-              TextButton(
-                onPressed: () => setState(() => _verPasos = !_verPasos),
-                child: Text(
-                  _verPasos ? 'Ocultar indicaciones' : 'Indicaciones',
-                ),
-              ),
-            TextButton(
-              onPressed: _quitarRuta,
-              child: const Text('Quitar ruta'),
-            ),
-          ],
-        ),
-        if (_verPasos && ruta != null && ruta.pasos.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          for (final paso in ruta.pasos)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Text(
-                '${paso.instruccion} · ${textoDistancia(paso.distanciaMetros)}',
-              ),
-            ),
-        ],
-      ],
-    );
-  }
-}
-
-class _MarcaElegida {
-  const _MarcaElegida({
-    required this.titulo,
-    required this.detalle,
-    required this.agrupada,
-    this.lugar,
-  });
-
-  final String titulo;
-  final String detalle;
-  final bool agrupada;
-  final Lugar? lugar;
-}
-
-Coordenada? coordenadaDeGeometria(Map<String?, Object?> geometria) {
-  return _coordenadaDeValor(geometria['coordinates']);
-}
-
-Coordenada? _coordenadaDeValor(Object? crudas) {
-  if (crudas is Point) {
-    return Coordenada(
-      crudas.coordinates.lng.toDouble(),
-      crudas.coordinates.lat.toDouble(),
-    );
-  }
-  if (crudas is Position) {
-    return Coordenada(crudas.lng.toDouble(), crudas.lat.toDouble());
-  }
-  if (crudas is List && crudas.length >= 2) {
-    return coordenadaDeNumeros(crudas[0], crudas[1]);
-  }
-  return null;
 }
 
 String _miles(int valor) {
@@ -1458,10 +1000,7 @@ class _EstadoConexion extends StatelessWidget {
         : ok
         ? 'API, PostgreSQL y PostGIS responden'
         : 'La cadena se corta en ${salud!.paso}';
-    final detalle =
-        errorRed ??
-        salud?.detalle ??
-        'Tocá probar para consultar la base mapa.';
+    final detalle = errorRed ?? salud?.detalle ?? 'Tocá probar para consultar la base mapa.';
 
     return Card(
       child: Padding(
@@ -1477,10 +1016,7 @@ class _EstadoConexion extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    titulo,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
+                  child: Text(titulo, style: Theme.of(context).textTheme.titleMedium),
                 ),
                 TextButton(
                   onPressed: cargando ? null : onProbar,
@@ -1498,8 +1034,7 @@ class _EstadoConexion extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  if (salud!.base != null)
-                    _Dato(etiqueta: 'Base', valor: salud!.base!),
+                  if (salud!.base != null) _Dato(etiqueta: 'Base', valor: salud!.base!),
                   if (salud!.usuario != null)
                     _Dato(etiqueta: 'Usuario', valor: salud!.usuario!),
                   if (salud!.postgis != null)
@@ -1553,17 +1088,9 @@ class _Aviso extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                Icons.map_outlined,
-                size: 40,
-                color: Theme.of(context).colorScheme.primary,
-              ),
+              Icon(Icons.map_outlined, size: 40, color: Theme.of(context).colorScheme.primary),
               const SizedBox(height: 12),
-              Text(
-                titulo,
-                style: Theme.of(context).textTheme.titleMedium,
-                textAlign: TextAlign.center,
-              ),
+              Text(titulo, style: Theme.of(context).textTheme.titleMedium, textAlign: TextAlign.center),
               const SizedBox(height: 8),
               Text(texto, textAlign: TextAlign.center),
             ],
