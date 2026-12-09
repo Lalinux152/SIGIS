@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import psycopg
@@ -216,6 +217,19 @@ def _filtro_comuna(comuna: str | None) -> str | None:
         return None
     limpia = comuna.strip()
     return limpia or None
+
+
+def _periodo_mes_inicio(periodo: str | None) -> str | None:
+    if periodo is None:
+        return None
+    txt = periodo.strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.strptime(txt, "%Y-%m")
+    except ValueError:
+        return ""
+    return dt.strftime("%Y-%m-01")
 
 
 @app.get("/siniestros")
@@ -767,6 +781,293 @@ def indice_resumen(
                 "base": base,
                 "por_nivel_4": por_nivel_4,
                 "por_nivel_3": por_nivel_3,
+                "por_clase": por_clase,
+                "top_tramos": top_tramos,
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/indice/dinamico")
+def indice_dinamico_tramos(
+    tipo_dia: str = Query(default="laboral"),
+    franja_horaria: str = Query(default="06_11"),
+    periodo: str | None = Query(default=None, description="Formato YYYY-MM"),
+    nivel: str | None = Query(default=None),
+    oeste: float = -180,
+    sur: float = -85,
+    este: float = 180,
+    norte: float = 85,
+    limit: int = Query(default=5000, ge=1, le=20000),
+) -> dict:
+    """GeoJSON de tramos con indice dinamico (ML) para un mes objetivo."""
+    tipo_dia = (tipo_dia or "").strip().lower()
+    franja_horaria = (franja_horaria or "").strip().lower()
+    nivel = _filtro_comuna(nivel)
+    periodo_inicio = _periodo_mes_inicio(periodo)
+
+    if tipo_dia not in {"laboral", "fin_semana"}:
+        return _paso("filtro", "tipo_dia invalido. Usa: laboral o fin_semana.")
+    if franja_horaria not in {"06_11", "12_17", "18_21", "22_05"}:
+        return _paso("filtro", "franja_horaria invalida. Usa: 06_11, 12_17, 18_21, 22_05.")
+    if periodo is not None and periodo_inicio == "":
+        return _paso("filtro", "periodo invalido. Usa formato YYYY-MM.")
+
+    niveles_validos = {"bajo", "medio", "moderado", "alto", "muy_alto"}
+    if nivel is not None and nivel.lower() not in niveles_validos:
+        return _paso("filtro", "nivel invalido. Usa: bajo, medio, moderado, alto o muy_alto.")
+
+    oeste = _acotar(oeste, -180, 180)
+    este = _acotar(este, -180, 180)
+    sur = _acotar(sur, -85, 85)
+    norte = _acotar(norte, -85, 85)
+    if sur > norte:
+        sur, norte = norte, sur
+    cajas = _envelopes(oeste, sur, este, norte)
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '30s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COALESCE(%s::date, MAX(periodo_objetivo)) AS periodo_objetivo
+                    FROM indice_dinamico_tramo_mes_rm
+                    WHERE tipo_dia = %s
+                      AND franja_horaria = %s
+                    """,
+                    (periodo_inicio, tipo_dia, franja_horaria),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta indice_dinamico_tramo_mes_rm. Ejecuta scripts/ejecutar_fase3_ml.sh.",
+                )
+
+            periodo_row = cur.fetchone()
+            periodo_objetivo = periodo_row["periodo_objetivo"] if periodo_row else None
+            if periodo_objetivo is None:
+                return _paso("datos", "No hay score dinamico para los filtros solicitados.")
+
+            cur.execute(
+                """
+                SELECT COUNT(*)::int AS total
+                FROM indice_dinamico_tramo_mes_rm i
+                WHERE i.periodo_objetivo = %s
+                  AND i.tipo_dia = %s
+                  AND i.franja_horaria = %s
+                  AND (%s::text IS NULL OR i.nivel_4 = %s OR i.nivel_3 = %s)
+                """,
+                (periodo_objetivo, tipo_dia, franja_horaria, nivel, nivel, nivel),
+            )
+            total = cur.fetchone()["total"]
+
+            features: list[dict] = []
+            for caja in cajas:
+                cur.execute(
+                    """
+                    SELECT
+                      i.tramo_id,
+                      i.osm_way_id,
+                      i.highway,
+                      i.clase_via_preliminar,
+                      i.tipo_dia,
+                      i.franja_horaria,
+                      i.periodo_objetivo,
+                      i.pred_siniestros_next,
+                      i.indice_dinamico_0_1,
+                      i.indice_dinamico_0_100,
+                      i.nivel_4,
+                      i.nivel_3,
+                      ST_AsGeoJSON(v.geom)::text AS geom_json
+                    FROM indice_dinamico_tramo_mes_rm i
+                    JOIN red_vial_osm_rm_clasificada v
+                      ON v.id = i.tramo_id
+                    WHERE i.periodo_objetivo = %s
+                      AND i.tipo_dia = %s
+                      AND i.franja_horaria = %s
+                      AND (%s::text IS NULL OR i.nivel_4 = %s OR i.nivel_3 = %s)
+                      AND v.geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                    ORDER BY i.indice_dinamico_0_1 DESC
+                    LIMIT %s
+                    """,
+                    (
+                        periodo_objetivo,
+                        tipo_dia,
+                        franja_horaria,
+                        nivel,
+                        nivel,
+                        nivel,
+                        caja[0],
+                        caja[1],
+                        caja[2],
+                        caja[3],
+                        limit,
+                    ),
+                )
+                for fila in cur.fetchall():
+                    geom_json = fila.pop("geom_json")
+                    if not geom_json:
+                        continue
+                    features.append(
+                        {
+                            "type": "Feature",
+                            "geometry": json.loads(geom_json),
+                            "properties": fila,
+                        }
+                    )
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Tramos con indice dinamico (ML).",
+                "filtros": {
+                    "periodo_objetivo": str(periodo_objetivo),
+                    "tipo_dia": tipo_dia,
+                    "franja_horaria": franja_horaria,
+                    "nivel": nivel,
+                    "limit": limit,
+                },
+                "total": total,
+                "devueltos": len(features),
+                "geojson": {"type": "FeatureCollection", "features": features},
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/indice/dinamico/resumen")
+def indice_dinamico_resumen(
+    tipo_dia: str = Query(default="laboral"),
+    franja_horaria: str = Query(default="06_11"),
+    periodo: str | None = Query(default=None, description="Formato YYYY-MM"),
+) -> dict:
+    """Resumen agregado del indice dinamico para dashboard."""
+    tipo_dia = (tipo_dia or "").strip().lower()
+    franja_horaria = (franja_horaria or "").strip().lower()
+    periodo_inicio = _periodo_mes_inicio(periodo)
+
+    if tipo_dia not in {"laboral", "fin_semana"}:
+        return _paso("filtro", "tipo_dia invalido. Usa: laboral o fin_semana.")
+    if franja_horaria not in {"06_11", "12_17", "18_21", "22_05"}:
+        return _paso("filtro", "franja_horaria invalida. Usa: 06_11, 12_17, 18_21, 22_05.")
+    if periodo is not None and periodo_inicio == "":
+        return _paso("filtro", "periodo invalido. Usa formato YYYY-MM.")
+
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '30s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT COALESCE(%s::date, MAX(periodo_objetivo)) AS periodo_objetivo
+                    FROM indice_dinamico_tramo_mes_rm
+                    WHERE tipo_dia = %s
+                      AND franja_horaria = %s
+                    """,
+                    (periodo_inicio, tipo_dia, franja_horaria),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Falta indice_dinamico_tramo_mes_rm. Ejecuta scripts/ejecutar_fase3_ml.sh.",
+                )
+
+            periodo_row = cur.fetchone()
+            periodo_objetivo = periodo_row["periodo_objetivo"] if periodo_row else None
+            if periodo_objetivo is None:
+                return _paso("datos", "No hay score dinamico para los filtros solicitados.")
+
+            cur.execute(
+                """
+                SELECT COUNT(*)::int AS total,
+                       ROUND(AVG(indice_dinamico_0_1)::numeric, 4) AS promedio,
+                       ROUND(percentile_disc(0.5) WITHIN GROUP (ORDER BY indice_dinamico_0_1)::numeric, 4) AS mediana,
+                       ROUND(MAX(indice_dinamico_0_1)::numeric, 4) AS maximo
+                FROM indice_dinamico_tramo_mes_rm
+                WHERE periodo_objetivo = %s
+                  AND tipo_dia = %s
+                  AND franja_horaria = %s
+                """,
+                (periodo_objetivo, tipo_dia, franja_horaria),
+            )
+            base = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT nivel_4, COUNT(*)::int AS n
+                FROM indice_dinamico_tramo_mes_rm
+                WHERE periodo_objetivo = %s
+                  AND tipo_dia = %s
+                  AND franja_horaria = %s
+                GROUP BY nivel_4
+                ORDER BY n DESC
+                """,
+                (periodo_objetivo, tipo_dia, franja_horaria),
+            )
+            por_nivel_4 = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT clase_via_preliminar,
+                       COUNT(*)::int AS tramos,
+                       ROUND(AVG(indice_dinamico_0_1)::numeric, 4) AS indice_promedio,
+                       ROUND(MAX(indice_dinamico_0_1)::numeric, 4) AS indice_maximo
+                FROM indice_dinamico_tramo_mes_rm
+                WHERE periodo_objetivo = %s
+                  AND tipo_dia = %s
+                  AND franja_horaria = %s
+                GROUP BY clase_via_preliminar
+                ORDER BY indice_promedio DESC
+                """,
+                (periodo_objetivo, tipo_dia, franja_horaria),
+            )
+            por_clase = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT tramo_id,
+                       osm_way_id,
+                       highway,
+                       clase_via_preliminar,
+                       pred_siniestros_next,
+                       indice_dinamico_0_1,
+                       indice_dinamico_0_100,
+                       nivel_4
+                FROM indice_dinamico_tramo_mes_rm
+                WHERE periodo_objetivo = %s
+                  AND tipo_dia = %s
+                  AND franja_horaria = %s
+                ORDER BY indice_dinamico_0_1 DESC
+                LIMIT 20
+                """,
+                (periodo_objetivo, tipo_dia, franja_horaria),
+            )
+            top_tramos = cur.fetchall()
+
+            return {
+                "ok": True,
+                "paso": "listo",
+                "detalle": "Resumen del indice dinamico para dashboard.",
+                "filtros": {
+                    "periodo_objetivo": str(periodo_objetivo),
+                    "tipo_dia": tipo_dia,
+                    "franja_horaria": franja_horaria,
+                },
+                "base": base,
+                "por_nivel_4": por_nivel_4,
                 "por_clase": por_clase,
                 "top_tramos": top_tramos,
             }

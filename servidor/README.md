@@ -309,3 +309,53 @@ Documento final completado con resultados reales:
 Plantilla base (opcional, para futuras iteraciones):
 
 - `servidor/docs/plantilla_evidencia_fase1.md`
+
+## Fase 3 (indice dinamico con machine learning)
+
+Objetivo:
+
+- Entrenar un modelo de riesgo dinamico por tramo con historial 2017-2024.
+- Usar la base de Fase 1 (`red_vial_osm_rm_clasificada`, componente `E`, ventanas por tipo de dia/franja).
+
+Pipeline implementado:
+
+- `servidor/sql/018_fase3_dataset_ml_rm.sql`
+	- crea vista `siniestros_rm_2017_2024_base`
+	- crea asignacion `siniestro_tramo_rm_asignacion_2017_2024`
+	- crea dataset `fase3_tramo_mes_dataset_rm` con lags/rolling y target a mes siguiente
+- `servidor/scripts/entrenar_indice_dinamico_ml.py`
+	- entrena modelo `HistGradientBoostingRegressor` (loss poisson)
+	- valida en 2024 (metricas MAE/RMSE)
+	- guarda artefacto en `servidor/modelos/indice_dinamico_v1.joblib`
+	- publica scoring en tabla `indice_dinamico_tramo_mes_rm`
+- `servidor/scripts/ejecutar_fase3_ml.sh`
+	- ejecuta SQL + entrenamiento + reporte resumen
+
+Ejecucion:
+
+```bash
+cd servidor
+source .venv/bin/activate
+pip install -r requirements.txt
+./scripts/ejecutar_fase3_ml.sh
+```
+
+Salida esperada:
+
+- tabla `fase3_tramo_mes_dataset_rm`
+- tabla `indice_dinamico_tramo_mes_rm`
+- modelo `servidor/modelos/indice_dinamico_v1.joblib`
+- metricas `servidor/reports/fase3_ml_metricas_YYYYMMDD_HHMMSS.json`
+- resumen `servidor/reports/fase3_ml_resumen_YYYYMMDD_HHMMSS.txt`
+
+Nuevos endpoints API:
+
+```bash
+curl "http://127.0.0.1:8000/indice/dinamico/resumen?tipo_dia=laboral&franja_horaria=06_11&periodo=2024-12"
+curl "http://127.0.0.1:8000/indice/dinamico?tipo_dia=laboral&franja_horaria=06_11&periodo=2024-12&nivel=alto&oeste=-71.0&sur=-33.9&este=-70.3&norte=-33.2&limit=2000"
+```
+
+Notas metodologicas:
+
+- Si en `public.siniestros` no existen anos 2017-2019, el pipeline usa el historial realmente disponible dentro de 2017-2024.
+- El indice dinamico queda normalizado por grupo (`periodo_objetivo`, `clase_via_preliminar`, `tipo_dia`, `franja_horaria`) para mantener comparabilidad operativa con la logica de niveles usada en Fase 1.
