@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
 MODEL_DIR = ROOT / "modelos"
 REPORT_DIR = ROOT / "reports"
-MODEL_PATH = MODEL_DIR / "indice_dinamico_v1.joblib"
+MODEL_PATH = MODEL_DIR / "indice_dinamico_v2.joblib"
 
 
 def leer_env(path: Path) -> dict[str, str]:
@@ -107,8 +107,118 @@ def calcular_nivel(score: float) -> str:
     return "bajo"
 
 
-def entrenar_y_predecir(df: pd.DataFrame) -> tuple[Pipeline, dict[str, float], pd.DataFrame]:
-    df = df.copy()
+def preprocesar_features(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["mes_sin"] = np.sin(2.0 * np.pi * out["mes"] / 12.0)
+    out["mes_cos"] = np.cos(2.0 * np.pi * out["mes"] / 12.0)
+    out["trend_siniestros"] = out["roll3_siniestros"] - out["lag3_siniestros"]
+    out["trend_severidad"] = out["roll3_severidad"] - out["lag1_severidad"]
+    return out
+
+
+def build_preprocessor(feature_cols_num: list[str], feature_cols_cat: list[str]) -> ColumnTransformer:
+    return ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", feature_cols_num),
+            (
+                "cat",
+                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                feature_cols_cat,
+            ),
+        ]
+    )
+
+
+def capture_top10(df: pd.DataFrame, preds: np.ndarray) -> float:
+    tmp = df[["periodo_objetivo", "tipo_dia", "franja_horaria", "y_siniestros_next"]].copy()
+    tmp["pred"] = preds
+
+    caps: list[float] = []
+    for _, g in tmp.groupby(["periodo_objetivo", "tipo_dia", "franja_horaria"], dropna=False):
+        if g.empty:
+            continue
+        y_total = float(g["y_siniestros_next"].sum())
+        if y_total <= 0:
+            continue
+        k = max(1, int(np.ceil(len(g) * 0.10)))
+        top = g.nlargest(k, "pred")
+        caps.append(float(top["y_siniestros_next"].sum()) / y_total)
+
+    if not caps:
+        return 0.0
+    return float(np.mean(caps))
+
+
+def entrenar_poisson(
+    train_df: pd.DataFrame,
+    pred_df: pd.DataFrame,
+    feature_cols_num: list[str],
+    feature_cols_cat: list[str],
+    params: dict,
+) -> tuple[Pipeline, np.ndarray]:
+    x_cols = feature_cols_num + feature_cols_cat
+    x_train = train_df[x_cols]
+    y_train = train_df["y_siniestros_next"].astype(float)
+    x_pred = pred_df[x_cols]
+
+    pre = build_preprocessor(feature_cols_num, feature_cols_cat)
+    model = HistGradientBoostingRegressor(random_state=42, **params)
+    pipe = Pipeline([("pre", pre), ("model", model)])
+
+    w = np.where(y_train > 0, 2.0, 1.0)
+    pipe.fit(x_train, y_train, model__sample_weight=w)
+    pred = np.maximum(pipe.predict(x_pred), 0.0)
+    return pipe, pred
+
+
+def seleccionar_parametros(
+    train_tune: pd.DataFrame,
+    val_tune: pd.DataFrame,
+    feature_cols_num: list[str],
+    feature_cols_cat: list[str],
+) -> tuple[dict, dict[str, float]]:
+    grid = [
+        {"loss": "poisson", "max_depth": 6, "learning_rate": 0.05, "max_iter": 220, "min_samples_leaf": 40},
+        {"loss": "poisson", "max_depth": 8, "learning_rate": 0.05, "max_iter": 280, "min_samples_leaf": 40},
+        {"loss": "poisson", "max_depth": 10, "learning_rate": 0.03, "max_iter": 420, "min_samples_leaf": 25},
+        {"loss": "poisson", "max_depth": 8, "learning_rate": 0.03, "max_iter": 500, "min_samples_leaf": 15},
+    ]
+
+    best: tuple[dict, float, float] | None = None
+
+    for params in grid:
+        _, pred = entrenar_poisson(
+            train_tune,
+            val_tune,
+            feature_cols_num,
+            feature_cols_cat,
+            params,
+        )
+        y_val = val_tune["y_siniestros_next"].astype(float).to_numpy()
+        mae = float(mean_absolute_error(y_val, pred))
+        cap10 = capture_top10(val_tune, pred)
+
+        if best is None:
+            best = (params, cap10, mae)
+            continue
+
+        _, best_cap10, best_mae = best
+        if cap10 > best_cap10 + 1e-9 or (abs(cap10 - best_cap10) <= 1e-9 and mae < best_mae):
+            best = (params, cap10, mae)
+
+    if best is None:
+        raise RuntimeError("No se pudo seleccionar parametros para Fase 3 v2.")
+
+    params, cap10, mae = best
+    info = {
+        "val_2023_capture_top10": float(cap10),
+        "val_2023_mae": float(mae),
+    }
+    return params, info
+
+
+def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float], pd.DataFrame]:
+    df = preprocesar_features(df)
     df["anio_objetivo"] = pd.to_datetime(df["periodo_objetivo"]).dt.year
 
     feature_cols_num = [
@@ -128,9 +238,12 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[Pipeline, dict[str, float], p
         "gap_meses",
         "e_norm",
         "mes",
+        "mes_sin",
+        "mes_cos",
+        "trend_siniestros",
+        "trend_severidad",
     ]
     feature_cols_cat = ["clase_via_preliminar", "tipo_dia", "franja_horaria", "highway"]
-    target_col = "y_siniestros_next"
 
     train = df[df["anio_objetivo"] <= 2023].copy()
     test = df[df["anio_objetivo"] == 2024].copy()
@@ -140,44 +253,44 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[Pipeline, dict[str, float], p
     if test.empty:
         raise RuntimeError("No hay filas de validacion (anio objetivo 2024) para Fase 3.")
 
-    pre = ColumnTransformer(
-        transformers=[
-            ("num", "passthrough", feature_cols_num),
-            (
-                "cat",
-                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-                feature_cols_cat,
-            ),
-        ]
+    train_tune = train[train["anio_objetivo"] <= 2022].copy()
+    val_tune = train[train["anio_objetivo"] == 2023].copy()
+
+    if train_tune.empty or val_tune.empty:
+        train_tune = train.sample(frac=0.8, random_state=42)
+        val_tune = train.drop(train_tune.index)
+
+    params, tune_info = seleccionar_parametros(
+        train_tune,
+        val_tune,
+        feature_cols_num,
+        feature_cols_cat,
     )
 
-    model = HistGradientBoostingRegressor(
-        loss="poisson",
-        learning_rate=0.05,
-        max_depth=8,
-        max_iter=280,
-        min_samples_leaf=40,
-        random_state=42,
+    model_2024, pred_test = entrenar_poisson(
+        train,
+        test,
+        feature_cols_num,
+        feature_cols_cat,
+        params,
     )
 
-    pipe = Pipeline([("pre", pre), ("model", model)])
+    y_test = test["y_siniestros_next"].astype(float).to_numpy()
+    mae_model = float(mean_absolute_error(y_test, pred_test))
+    rmse_model = float(root_mean_squared_error(y_test, pred_test))
+    cap10_model = capture_top10(test, pred_test)
 
-    X_train = train[feature_cols_num + feature_cols_cat]
-    y_train = train[target_col].astype(float)
-    X_test = test[feature_cols_num + feature_cols_cat]
-    y_test = test[target_col].astype(float)
+    baseline = test["lag1_siniestros"].astype(float).to_numpy()
+    mae_baseline = float(mean_absolute_error(y_test, baseline))
+    rmse_baseline = float(root_mean_squared_error(y_test, baseline))
 
-    pipe.fit(X_train, y_train)
-
-    pred_test = np.maximum(pipe.predict(X_test), 0.0)
-    mae = float(mean_absolute_error(y_test, pred_test))
-    rmse = float(root_mean_squared_error(y_test, pred_test))
-
-    # Entrena final sobre todo 2017-2024 disponible para publicar score historico.
-    X_full = df[feature_cols_num + feature_cols_cat]
-    y_full = df[target_col].astype(float)
-    pipe.fit(X_full, y_full)
-    pred_full = np.maximum(pipe.predict(X_full), 0.0)
+    model_full, pred_full = entrenar_poisson(
+        df,
+        df,
+        feature_cols_num,
+        feature_cols_cat,
+        params,
+    )
 
     out = df[
         [
@@ -213,13 +326,34 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[Pipeline, dict[str, float], p
     )
 
     metrics = {
-        "mae_2024": mae,
-        "rmse_2024": rmse,
+        "mae_2024": mae_model,
+        "rmse_2024": rmse_model,
+        "capture_top10_2024": cap10_model,
+        "mae_baseline_lag1_2024": mae_baseline,
+        "rmse_baseline_lag1_2024": rmse_baseline,
+        "lift_capture_top10_vs_random": cap10_model / 0.10 if cap10_model > 0 else 0.0,
+        "mejora_mae_vs_baseline_pct": ((mae_baseline - mae_model) / mae_baseline * 100.0)
+        if mae_baseline > 0
+        else 0.0,
+        "mejora_rmse_vs_baseline_pct": ((rmse_baseline - rmse_model) / rmse_baseline * 100.0)
+        if rmse_baseline > 0
+        else 0.0,
         "n_train": float(len(train)),
         "n_test_2024": float(len(test)),
         "n_total": float(len(df)),
+        **tune_info,
     }
-    return pipe, metrics, out
+
+    model_bundle = {
+        "version": "fase3_ml_rm_v2",
+        "feature_cols_num": feature_cols_num,
+        "feature_cols_cat": feature_cols_cat,
+        "params": params,
+        "model_full": model_full,
+        "model_2024": model_2024,
+    }
+
+    return model_bundle, metrics, out
 
 
 def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
@@ -291,7 +425,7 @@ def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
                         float(row.indice_dinamico_0_100),
                         row.nivel_4,
                         row.nivel_3,
-                        "fase3_ml_rm_v1",
+                        "fase3_ml_rm_v2",
                     )
                 )
 
@@ -314,16 +448,16 @@ def main() -> None:
 
     with psycopg.connect(conninfo()) as conn:
         df = cargar_dataset(conn)
-        model, metrics, out = entrenar_y_predecir(df)
+        model_bundle, metrics, out = entrenar_y_predecir(df)
         publicar_score(conn, out)
 
-    joblib.dump(model, MODEL_PATH)
+    joblib.dump(model_bundle, MODEL_PATH)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     metrics_path = REPORT_DIR / f"fase3_ml_metricas_{stamp}.json"
     metrics.update(
         {
-            "modelo": "HistGradientBoostingRegressor(poisson)",
+            "modelo": "HistGradientBoostingRegressor(poisson)+temporal_tuning",
             "dataset_version": "rm_2017_2024_ml_v1",
             "modelo_path": str(MODEL_PATH.relative_to(ROOT)),
             "tabla_score": "indice_dinamico_tramo_mes_rm",

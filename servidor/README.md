@@ -324,9 +324,9 @@ Pipeline implementado:
 	- crea asignacion `siniestro_tramo_rm_asignacion_2017_2024`
 	- crea dataset `fase3_tramo_mes_dataset_rm` con lags/rolling y target a mes siguiente
 - `servidor/scripts/entrenar_indice_dinamico_ml.py`
-	- entrena modelo `HistGradientBoostingRegressor` (loss poisson)
-	- valida en 2024 (metricas MAE/RMSE)
-	- guarda artefacto en `servidor/modelos/indice_dinamico_v1.joblib`
+	- entrena modelo `HistGradientBoostingRegressor(poisson)` con tuning temporal (v2)
+	- valida en 2024 (metricas MAE/RMSE y captura top-10)
+	- guarda artefacto en `servidor/modelos/indice_dinamico_v2.joblib`
 	- publica scoring en tabla `indice_dinamico_tramo_mes_rm`
 - `servidor/scripts/ejecutar_fase3_ml.sh`
 	- ejecuta SQL + entrenamiento + reporte resumen
@@ -344,7 +344,7 @@ Salida esperada:
 
 - tabla `fase3_tramo_mes_dataset_rm`
 - tabla `indice_dinamico_tramo_mes_rm`
-- modelo `servidor/modelos/indice_dinamico_v1.joblib`
+- modelo `servidor/modelos/indice_dinamico_v2.joblib`
 - metricas `servidor/reports/fase3_ml_metricas_YYYYMMDD_HHMMSS.json`
 - resumen `servidor/reports/fase3_ml_resumen_YYYYMMDD_HHMMSS.txt`
 
@@ -359,3 +359,18 @@ Notas metodologicas:
 
 - Si en `public.siniestros` no existen anos 2017-2019, el pipeline usa el historial realmente disponible dentro de 2017-2024.
 - El indice dinamico queda normalizado por grupo (`periodo_objetivo`, `clase_via_preliminar`, `tipo_dia`, `franja_horaria`) para mantener comparabilidad operativa con la logica de niveles usada en Fase 1.
+
+Estado de cierre Fase 3 (v2, corrida 2026-12-09):
+
+- cobertura temporal efectiva del dataset: 2020-02 a 2024-12
+- filas dataset/score: 42824 / 42824
+- MAE 2024: 0.1737
+- RMSE 2024: 0.3137
+- baseline lag-1 (MAE/RMSE): 0.4436 / 0.7112
+- mejora vs baseline: 60.85% (MAE) y 55.89% (RMSE)
+- captura top-10 2024: 0.1180 (lift ~1.18x sobre azar)
+
+Alcance declarado:
+
+- Fase 3 queda cerrada como modelo dinamico operacional por tramo con datos georreferenciados 2020-2024.
+- La extension 2017-2019 requiere microdato georreferenciable (o proceso de geocodificacion documentado) para incorporacion completa al entrenamiento espacial.
