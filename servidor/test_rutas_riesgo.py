@@ -1,0 +1,99 @@
+import unittest
+from datetime import datetime
+
+from app.rutas_riesgo import (
+    asignar_roles,
+    desvio,
+    muestrear,
+    pintar,
+    resumir_muestras,
+    textos,
+    ventana_temporal,
+)
+
+
+class RutasRiesgoTest(unittest.TestCase):
+    def test_ventana_laboral_de_tarde(self):
+        tipo, franja = ventana_temporal(datetime(2026, 12, 9, 15, 0))
+        self.assertEqual(tipo, "laboral")
+        self.assertEqual(franja, "12_17")
+
+    def test_asigna_tres_roles_distintos(self):
+        rutas = asignar_roles(
+            [
+                {"duracion_segundos": 600, "riesgo": 0.8},
+                {"duracion_segundos": 900, "riesgo": 0.2},
+                {"duracion_segundos": 750, "riesgo": 0.45},
+            ]
+        )
+        self.assertEqual([ruta["rol"] for ruta in rutas], ["segura", "mixta", "rapida"])
+        self.assertEqual(rutas[0]["riesgo"], 0.2)
+        self.assertEqual(rutas[2]["duracion_segundos"], 600)
+
+    def test_si_la_mas_corta_tambien_es_la_mas_segura_no_se_duplica(self):
+        rutas = asignar_roles(
+            [
+                {"duracion_segundos": 500, "riesgo": 0.1},
+                {"duracion_segundos": 700, "riesgo": 0.4},
+                {"duracion_segundos": 900, "riesgo": 0.7},
+            ]
+        )
+        roles = {ruta["rol"] for ruta in rutas}
+        self.assertEqual(roles, {"segura", "mixta", "rapida"})
+        self.assertEqual(len(rutas), 3)
+        segura = next(ruta for ruta in rutas if ruta["rol"] == "segura")
+        self.assertEqual(segura["riesgo"], 0.1)
+
+    def test_una_sola_ruta_queda_como_segura(self):
+        rutas = asignar_roles([{"duracion_segundos": 400, "riesgo": 0.3}])
+        self.assertEqual(rutas[0]["rol"], "segura")
+
+    def test_textos_de_exposicion(self):
+        etiqueta, subtitulo, detalle = textos(
+            {"rol": "segura", "zonas_altas": 0, "zonas_medias": 0}
+        )
+        self.assertEqual(etiqueta, "Recomendada")
+        self.assertEqual(subtitulo, "Menor exposición")
+        self.assertIn("0 zonas", detalle)
+        _, _, directa = textos({"rol": "rapida", "zonas_altas": 2, "zonas_medias": 1})
+        self.assertIn("2 zonas alta", directa)
+
+    def test_pinta_el_tramo_rojo_en_el_medio(self):
+        coordenadas = [[0, 0], [0.001, 0], [0.002, 0], [0.003, 0]]
+        muestras = [
+            {"s": 0, "color": "bajo"},
+            {"s": 80, "color": "alto"},
+            {"s": 240, "color": "bajo"},
+        ]
+        grupos = pintar(coordenadas, muestras)
+        niveles = [grupo["nivel"] for grupo in grupos]
+        self.assertIn("alto", niveles)
+        self.assertGreaterEqual(len(grupos[0]["coordinates"]), 2)
+
+    def test_resumen_cuenta_zonas_y_promedia_el_riesgo(self):
+        resumen = resumir_muestras(
+            [
+                {"s": 0, "indice": 0.1, "color": "bajo", "tramo_id": 1, "distancia_m": 10},
+                {"s": 100, "indice": 0.9, "color": "alto", "tramo_id": 2, "distancia_m": 10},
+                {"s": 200, "indice": 0.9, "color": "alto", "tramo_id": 2, "distancia_m": 10},
+            ]
+        )
+        self.assertEqual(resumen["zonas_altas"], 1)
+        self.assertGreater(resumen["riesgo"], 0.1)
+
+    def test_el_desvio_no_cae_sobre_la_recta(self):
+        origen = (-70.67, -33.45)
+        destino = (-70.60, -33.42)
+        punto = desvio(origen, destino, 1, distancia_m=700)
+        medio = ((origen[0] + destino[0]) / 2, (origen[1] + destino[1]) / 2)
+        self.assertGreater(abs(punto[0] - medio[0]) + abs(punto[1] - medio[1]), 0.004)
+
+    def test_muestreo_incluye_los_extremos(self):
+        puntos = muestrear([[-70.65, -33.45], [-70.64, -33.45]], paso_m=50, max_puntos=20)
+        self.assertGreaterEqual(len(puntos), 2)
+        self.assertEqual(puntos[0]["lng"], -70.65)
+        self.assertAlmostEqual(puntos[-1]["lng"], -70.64, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

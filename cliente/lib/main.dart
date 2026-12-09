@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
+import 'package:sigis/navegacion.dart';
+import 'package:sigis/rutas.dart';
 
 const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
@@ -217,8 +221,8 @@ class ConexionPage extends StatefulWidget {
 
 class _ConexionPageState extends State<ConexionPage> {
   static final CameraViewportState _vistaMundo = CameraViewportState(
-    center: Point(coordinates: Position(0, 15)),
-    zoom: 1.1,
+    center: Point(coordinates: Position(-70.65, -33.45)),
+    zoom: 11,
   );
 
   late final String _apiBase = resolverApiBase();
@@ -251,6 +255,20 @@ class _ConexionPageState extends State<ConexionPage> {
   int _pedidoIndice = 0;
   String? _vistaConsultada;
   Timer? _reintentoVista;
+  final TextEditingController _destinoCtrl = TextEditingController();
+  Timer? _busquedaTimer;
+  StreamSubscription<geo.Position>? _posicion;
+  List<Lugar> _sugerencias = const [];
+  List<OpcionRuta> _opciones = const [];
+  Lugar? _origenNav;
+  Lugar? _destinoNav;
+  String _perfilNav = 'auto';
+  int _seleccionRuta = 0;
+  int _pasoNav = 0;
+  bool _cargandoRuta = false;
+  bool _navegando = false;
+  String? _errorRuta;
+  GeoJsonSource? _fuenteRutas;
 
   @override
   void initState() {
@@ -265,6 +283,9 @@ class _ConexionPageState extends State<ConexionPage> {
   @override
   void dispose() {
     _reintentoVista?.cancel();
+    _busquedaTimer?.cancel();
+    _posicion?.cancel();
+    _destinoCtrl.dispose();
     super.dispose();
   }
 
@@ -659,6 +680,80 @@ class _ConexionPageState extends State<ConexionPage> {
         radius: 16,
       ),
     );
+    final fuenteRutas = GeoJsonSource(
+      id: 'rutas-riesgo',
+      data: '{"type":"FeatureCollection","features":[]}',
+    );
+    _fuenteRutas = fuenteRutas;
+    await mapa.addSource(fuenteRutas);
+    await mapa.addLayer(
+      LineLayer(
+        id: 'rutas-riesgo-lineas',
+        sourceId: 'rutas-riesgo',
+        filter: const [
+          '==',
+          ['get', 'rol'],
+          'tramo',
+        ],
+        lineCap: LineCap.ROUND,
+        lineJoin: LineJoin.ROUND,
+        lineColorExpression: const [
+          'match',
+          ['get', 'nivel'],
+          'alto',
+          '#D4533E',
+          'medio',
+          '#E39B2B',
+          '#1B7F4E',
+        ],
+        lineWidthExpression: const [
+          'case',
+          ['==', ['to-number', ['get', 'seleccionada']], 1],
+          7,
+          3.5,
+        ],
+        lineOpacityExpression: const [
+          'case',
+          ['==', ['to-number', ['get', 'seleccionada']], 1],
+          0.95,
+          0.38,
+        ],
+        lineSortKeyExpression: const [
+          'to-number',
+          ['get', 'seleccionada'],
+        ],
+      ),
+    );
+    await mapa.addLayer(
+      CircleLayer(
+        id: 'rutas-origen',
+        sourceId: 'rutas-riesgo',
+        filter: const [
+          '==',
+          ['get', 'rol'],
+          'origen',
+        ],
+        circleRadius: 7,
+        circleColor: 0xFF0E6B57,
+        circleStrokeWidth: 2,
+        circleStrokeColor: 0xFFFFFFFF,
+      ),
+    );
+    await mapa.addLayer(
+      CircleLayer(
+        id: 'rutas-destino',
+        sourceId: 'rutas-riesgo',
+        filter: const [
+          '==',
+          ['get', 'rol'],
+          'destino',
+        ],
+        circleRadius: 7,
+        circleColor: 0xFF163A3A,
+        circleStrokeWidth: 2,
+        circleStrokeColor: 0xFFFFFFFF,
+      ),
+    );
   }
 
   Future<void> _aplicarMarcas(String geojson) async {
@@ -699,6 +794,345 @@ class _ConexionPageState extends State<ConexionPage> {
       _seleccionTitulo = 'Indice $indice · $nivel';
       _seleccionDetalle = 'Clase $clase · siniestros $siniestros';
     });
+  }
+
+  OpcionRuta? get _opcionElegida {
+    if (_opciones.isEmpty) {
+      return null;
+    }
+    return _opciones[_seleccionRuta.clamp(0, _opciones.length - 1)];
+  }
+
+  void _alEscribirDestino(String texto) {
+    setState(() {});
+    _busquedaTimer?.cancel();
+    _busquedaTimer = Timer(const Duration(milliseconds: 350), () {
+      _buscarDestino(texto);
+    });
+  }
+
+  Future<void> _buscarDestino(String texto) async {
+    if (!tokenMapboxValido(accessToken) || texto.trim().length < 3) {
+      if (mounted) {
+        setState(() => _sugerencias = const []);
+      }
+      return;
+    }
+    try {
+      final lugares = await buscarLugares(
+        token: accessToken,
+        consulta: texto,
+        cercaLng: _origenNav?.lng ?? -70.65,
+        cercaLat: _origenNav?.lat ?? -33.45,
+      );
+      if (!mounted || _destinoCtrl.text.trim() != texto.trim()) {
+        return;
+      }
+      setState(() => _sugerencias = lugares);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _sugerencias = const []);
+      }
+    }
+  }
+
+  Future<void> _elegirDestino(Lugar lugar) async {
+    _destinoCtrl.text = lugar.nombre;
+    setState(() {
+      _destinoNav = lugar;
+      _sugerencias = const [];
+      _navegando = false;
+    });
+    await _pedirOpciones();
+  }
+
+  void _cambiarPerfil(String perfil) {
+    if (perfil == _perfilNav) {
+      return;
+    }
+    setState(() => _perfilNav = perfil);
+    if (_destinoNav != null) {
+      _pedirOpciones();
+    }
+  }
+
+  Future<void> _limpiarDestino() async {
+    _destinoCtrl.clear();
+    await _posicion?.cancel();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _destinoNav = null;
+      _sugerencias = const [];
+      _opciones = const [];
+      _navegando = false;
+      _errorRuta = null;
+      _pasoNav = 0;
+      _seleccionRuta = 0;
+    });
+    await _fuenteRutas?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+  }
+
+  Future<Lugar?> _ubicacionActual() async {
+    try {
+      final servicio = await geo.Geolocator.isLocationServiceEnabled();
+      if (!servicio) {
+        if (mounted) {
+          setState(() {
+            _errorRuta = 'Activá la ubicación del teléfono para salir desde donde estás.';
+          });
+        }
+        return null;
+      }
+      var permiso = await geo.Geolocator.checkPermission();
+      if (permiso == geo.LocationPermission.denied) {
+        permiso = await geo.Geolocator.requestPermission();
+      }
+      if (permiso == geo.LocationPermission.denied ||
+          permiso == geo.LocationPermission.deniedForever) {
+        if (mounted) {
+          setState(() {
+            _errorRuta = 'Necesito permiso de ubicación para trazar la ruta.';
+          });
+        }
+        return null;
+      }
+      final pos = await geo.Geolocator.getCurrentPosition(
+        locationSettings: const geo.LocationSettings(
+          accuracy: geo.LocationAccuracy.medium,
+        ),
+      );
+      final lugar = Lugar(
+        nombre: 'Tu ubicación',
+        detalle: 'Ubicación del dispositivo',
+        lng: pos.longitude,
+        lat: pos.latitude,
+        esAqui: true,
+      );
+      _origenNav = lugar;
+      try {
+        await _mapa?.location.updateSettings(
+          LocationComponentSettings(enabled: true, pulsingEnabled: true),
+        );
+      } catch (_) {}
+      return lugar;
+    } catch (error) {
+      if (mounted) {
+        setState(() => _errorRuta = 'No pude leer la ubicación. $error');
+      }
+      return null;
+    }
+  }
+
+  Future<void> _centrarEnMi() async {
+    final lugar = await _ubicacionActual();
+    if (lugar == null) {
+      return;
+    }
+    await _volar(lugar.lng, lugar.lat, 15);
+  }
+
+  Future<void> _pedirOpciones() async {
+    final destino = _destinoNav;
+    if (destino == null) {
+      return;
+    }
+    setState(() {
+      _cargandoRuta = true;
+      _errorRuta = null;
+      _navegando = false;
+    });
+    final origen = await _ubicacionActual();
+    if (origen == null) {
+      if (mounted) {
+        setState(() => _cargandoRuta = false);
+      }
+      return;
+    }
+    try {
+      final uri = Uri.parse('$_apiBase/rutas/opciones').replace(
+        queryParameters: {
+          'origen_lng': origen.lng.toString(),
+          'origen_lat': origen.lat.toString(),
+          'destino_lng': destino.lng.toString(),
+          'destino_lat': destino.lat.toString(),
+          'perfil': _perfilNav,
+        },
+      );
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 50));
+      final cuerpo = jsonDecode(respuesta.body);
+      final opciones = opcionesDesdeJson(cuerpo);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _opciones = opciones;
+        _seleccionRuta = 0;
+        _pasoNav = 0;
+        _origenNav = origen;
+      });
+      await _dibujarRutas();
+      await _encuadrarRutas();
+    } on FalloLugar catch (error) {
+      if (mounted) {
+        setState(() {
+          _opciones = const [];
+          _errorRuta = error.mensaje;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _opciones = const [];
+          _errorRuta = 'No pude calcular las rutas. $error';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _cargandoRuta = false);
+      }
+    }
+  }
+
+  Future<void> _dibujarRutas() async {
+    final elegida = _opcionElegida;
+    if (_opciones.isEmpty || elegida == null) {
+      return;
+    }
+    await _asegurarCapas();
+    await _fuenteIndice?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    await _fuente?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    await _fuenteRutas?.updateGeoJSON(
+      geojsonDeOpciones(
+        _opciones,
+        rolSeleccionado: elegida.rol,
+        soloSeleccionada: _navegando,
+      ),
+    );
+  }
+
+  Future<void> _encuadrarRutas() async {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.tramos.isEmpty) {
+      return;
+    }
+    var oeste = 180.0;
+    var este = -180.0;
+    var sur = 90.0;
+    var norte = -90.0;
+    for (final tramo in elegida.tramos) {
+      for (final par in tramo.coordenadas) {
+        oeste = math.min(oeste, par[0]);
+        este = math.max(este, par[0]);
+        sur = math.min(sur, par[1]);
+        norte = math.max(norte, par[1]);
+      }
+    }
+    final ancho = (este - oeste).abs();
+    final alto = (norte - sur).abs();
+    final span = ancho > alto ? ancho : alto;
+    final zoom = span < 0.01
+        ? 15.0
+        : span < 0.03
+        ? 13.5
+        : span < 0.08
+        ? 12.0
+        : span < 0.2
+        ? 10.5
+        : 9.0;
+    await _volar((oeste + este) / 2, (sur + norte) / 2, zoom);
+  }
+
+  void _elegirOpcion(int indice) {
+    setState(() {
+      _seleccionRuta = indice;
+      _pasoNav = 0;
+    });
+    _dibujarRutas();
+    _encuadrarRutas();
+  }
+
+  Future<void> _iniciarRuta() async {
+    setState(() {
+      _navegando = true;
+      _pasoNav = 0;
+    });
+    await _dibujarRutas();
+    await _seguirPosicion();
+  }
+
+  Future<void> _salirNavegacion() async {
+    await _posicion?.cancel();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _navegando = false);
+    await _dibujarRutas();
+    await _encuadrarRutas();
+  }
+
+  Future<void> _seguirPosicion() async {
+    await _posicion?.cancel();
+    _posicion = geo.Geolocator.getPositionStream(
+      locationSettings: const geo.LocationSettings(
+        accuracy: geo.LocationAccuracy.high,
+        distanceFilter: 8,
+      ),
+    ).listen((pos) {
+      if (!mounted || !_navegando) {
+        return;
+      }
+      setState(() {
+        _origenNav = Lugar(
+          nombre: 'Tu ubicación',
+          detalle: 'Ubicación del dispositivo',
+          lng: pos.longitude,
+          lat: pos.latitude,
+          esAqui: true,
+        );
+      });
+      _avanzarPaso(pos.longitude, pos.latitude);
+    });
+  }
+
+  void _avanzarPaso(double lng, double lat) {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.pasos.isEmpty) {
+      return;
+    }
+    final indice = _pasoNav.clamp(0, elegida.pasos.length - 1);
+    final paso = elegida.pasos[indice];
+    if (paso.lng == null || paso.lat == null) {
+      return;
+    }
+    final metros = distanciaMetros(lng, lat, paso.lng!, paso.lat!);
+    if (metros < 35 && indice + 1 < elegida.pasos.length) {
+      setState(() => _pasoNav = indice + 1);
+    }
+  }
+
+  String _textoPaso(PasoNav paso) {
+    final origen = _origenNav;
+    if (origen != null && paso.lng != null && paso.lat != null) {
+      return textoDistancia(
+        distanciaMetros(origen.lng, origen.lat, paso.lng!, paso.lat!),
+      );
+    }
+    return textoDistancia(paso.distanciaMetros);
+  }
+
+  String? _llegada() {
+    final elegida = _opcionElegida;
+    if (elegida == null) {
+      return null;
+    }
+    final hora = DateTime.now().add(
+      Duration(seconds: elegida.duracionSegundos.round()),
+    );
+    final minutos = hora.minute.toString().padLeft(2, '0');
+    final horas = hora.hour.toString().padLeft(2, '0');
+    return '$horas:$minutos';
   }
 
   Future<void> _volar(double lng, double lat, double zoom) async {
@@ -744,21 +1178,72 @@ class _ConexionPageState extends State<ConexionPage> {
   }
 
   Widget _conMapa() {
+    final hayRuta = _opciones.isNotEmpty || _cargandoRuta || _errorRuta != null;
+    final elegida = _opcionElegida;
+    final paso = elegida == null || elegida.pasos.isEmpty
+        ? null
+        : elegida.pasos[_pasoNav.clamp(0, elegida.pasos.length - 1)];
     return Stack(
       children: [
         Positioned.fill(child: _mapaWidget()),
+        if (_navegando && paso != null)
+          Positioned(
+            left: 12,
+            right: 12,
+            top: 12,
+            child: BannerManiobra(paso: paso, distancia: _textoPaso(paso)),
+          )
+        else
+          Positioned(
+            left: 12,
+            right: 12,
+            top: 12,
+            child: BarraBusqueda(
+              controlador: _destinoCtrl,
+              perfil: _perfilNav,
+              origen: _origenNav == null ? null : 'Desde tu ubicación',
+              sugerencias: _sugerencias,
+              onCambio: _alEscribirDestino,
+              onPerfil: _cambiarPerfil,
+              onLimpiar: _limpiarDestino,
+              onElegir: _elegirDestino,
+            ),
+          ),
         Positioned(
-          left: 12,
-          right: 12,
-          top: 12,
-          child: _tarjeta(compacto: true),
+          right: 16,
+          bottom: hayRuta ? 300 : 210,
+          child: FloatingActionButton.small(
+            heroTag: 'ubicacion',
+            backgroundColor: Colors.white,
+            foregroundColor: colorSigis,
+            onPressed: _centrarEnMi,
+            child: const Icon(Icons.my_location),
+          ),
         ),
-        Positioned(
-          left: 12,
-          right: 12,
-          bottom: 12,
-          child: _barraMarcas(),
-        ),
+        if (hayRuta)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: HojaRuta(
+              opciones: _opciones,
+              seleccion: _seleccionRuta,
+              navegando: _navegando,
+              cargando: _cargandoRuta,
+              error: _errorRuta,
+              llegada: _llegada(),
+              onElegir: _elegirOpcion,
+              onIniciar: _iniciarRuta,
+              onSalir: _salirNavegacion,
+            ),
+          )
+        else
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 12,
+            child: _barraMarcas(),
+          ),
       ],
     );
   }

@@ -9,6 +9,6 @@ void main() {
 
     expect(find.text('SIGIS'), findsOneWidget);
     expect(find.text('Conexión sin probar'), findsOneWidget);
-    expect(find.text('Falta el token de Mapbox'), findsOneWidget);
+    expect(find.text('Token de Mapbox no válido'), findsOneWidget);
   });
 }

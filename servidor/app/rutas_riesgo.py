@@ -1,0 +1,513 @@
+"""Opciones de ruta rápida, segura y mixta usando el índice 2022-2025."""
+
+from __future__ import annotations
+
+import json
+import math
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+UMBRAL_METROS = 75.0
+PASO_MUESTRA_M = 80.0
+MAX_MUESTRAS = 140
+
+COLORES = {
+    "bajo": "bajo",
+    "moderado": "medio",
+    "medio": "medio",
+    "alto": "alto",
+    "muy_alto": "alto",
+}
+
+
+def ventana_temporal(ahora: datetime) -> tuple[str, str]:
+    tipo = "laboral" if ahora.weekday() < 5 else "fin_semana"
+    hora = ahora.hour
+    if 6 <= hora <= 11:
+        franja = "06_11"
+    elif 12 <= hora <= 17:
+        franja = "12_17"
+    elif 18 <= hora <= 21:
+        franja = "18_21"
+    else:
+        franja = "22_05"
+    return tipo, franja
+
+
+def metros(a: list[float], b: list[float]) -> float:
+    radio = 6_371_000.0
+    lat1 = math.radians(a[1])
+    lat2 = math.radians(b[1])
+    dlat = math.radians(b[1] - a[1])
+    dlng = math.radians(b[0] - a[0])
+    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlng / 2) ** 2
+    return 2 * radio * math.asin(min(1.0, math.sqrt(h)))
+
+
+def muestrear(coordenadas: list[list[float]], paso_m: float = PASO_MUESTRA_M, max_puntos: int = MAX_MUESTRAS) -> list[dict]:
+    if len(coordenadas) < 2:
+        return []
+    total = 0.0
+    tramos = []
+    for origen, destino in zip(coordenadas, coordenadas[1:]):
+        largo = metros(origen, destino)
+        tramos.append((origen, destino, largo))
+        total += largo
+    if total <= 0:
+        return [{"lng": coordenadas[0][0], "lat": coordenadas[0][1], "s": 0.0}]
+    paso = max(paso_m, total / max(1, max_puntos - 1))
+    puntos = [{"lng": coordenadas[0][0], "lat": coordenadas[0][1], "s": 0.0}]
+    recorrido = 0.0
+    siguiente = paso
+    for origen, destino, largo in tramos:
+        if largo <= 0:
+            continue
+        while siguiente <= recorrido + largo + 1e-6:
+            t = (siguiente - recorrido) / largo
+            if t > 1:
+                break
+            puntos.append(
+                {
+                    "lng": origen[0] + (destino[0] - origen[0]) * t,
+                    "lat": origen[1] + (destino[1] - origen[1]) * t,
+                    "s": siguiente,
+                }
+            )
+            siguiente += paso
+        recorrido += largo
+    fin = coordenadas[-1]
+    if metros([puntos[-1]["lng"], puntos[-1]["lat"]], fin) > 5:
+        puntos.append({"lng": fin[0], "lat": fin[1], "s": total})
+    return puntos
+
+
+def nivel_color(nivel: str | None) -> str:
+    if not nivel:
+        return "bajo"
+    return COLORES.get(nivel, "bajo")
+
+
+def resumir_muestras(muestras: list[dict]) -> dict:
+    peso = 0.0
+    acumulado = 0.0
+    altas: set[int] = set()
+    medias: set[int] = set()
+    anterior = None
+    for muestra in muestras:
+        if anterior is not None:
+            largo = max(0.0, muestra["s"] - anterior["s"])
+            if largo > 0:
+                peso += largo
+                acumulado += largo * float(muestra.get("indice") or 0)
+        tramo = muestra.get("tramo_id")
+        color = muestra.get("color") or "bajo"
+        if tramo is not None and muestra.get("distancia_m", 0) <= UMBRAL_METROS:
+            if color == "alto":
+                altas.add(int(tramo))
+            elif color == "medio":
+                medias.add(int(tramo))
+        anterior = muestra
+    if peso <= 0 and muestras:
+        peso = 1.0
+        acumulado = float(muestras[-1].get("indice") or 0)
+    riesgo = (acumulado / peso) if peso else 0.0
+    return {
+        "riesgo": riesgo,
+        "zonas_altas": len(altas),
+        "zonas_medias": len(medias),
+    }
+
+
+def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
+    if len(coordenadas) < 2 or not muestras:
+        return []
+    acc = [0.0]
+    for origen, destino in zip(coordenadas, coordenadas[1:]):
+        acc.append(acc[-1] + metros(origen, destino))
+    niveles = []
+    cursor = 0
+    for s in acc:
+        while cursor + 1 < len(muestras) and abs(muestras[cursor + 1]["s"] - s) <= abs(muestras[cursor]["s"] - s):
+            cursor += 1
+        niveles.append(muestras[cursor].get("color") or "bajo")
+    grupos: list[dict] = []
+    actual = niveles[0]
+    coords = [coordenadas[0]]
+    for coordenada, nivel in zip(coordenadas[1:], niveles[1:]):
+        coords.append(coordenada)
+        if nivel != actual:
+            if len(coords) >= 2:
+                grupos.append({"nivel": actual, "coordinates": coords})
+            actual = nivel
+            coords = [coordenada]
+    if len(coords) >= 2:
+        grupos.append({"nivel": actual, "coordinates": coords})
+    elif grupos:
+        grupos[-1]["coordinates"].append(coords[-1])
+    return grupos
+
+
+def asignar_roles(rutas: list[dict]) -> list[dict]:
+    if not rutas:
+        return []
+    if len(rutas) == 1:
+        rutas[0]["rol"] = "segura"
+        return rutas
+    por_tiempo = sorted(rutas, key=lambda ruta: (ruta["duracion_segundos"], ruta["riesgo"]))
+    por_riesgo = sorted(rutas, key=lambda ruta: (ruta["riesgo"], ruta["duracion_segundos"]))
+    rapida = por_tiempo[0]
+    segura = por_riesgo[0]
+    if segura is rapida:
+        segura = por_riesgo[0]
+        rapida = por_tiempo[1]
+    resto = [ruta for ruta in rutas if ruta is not segura and ruta is not rapida]
+    if resto:
+        def balance(ruta: dict) -> float:
+            tiempos = [item["duracion_segundos"] for item in rutas]
+            riesgos = [item["riesgo"] for item in rutas]
+            return _normalizar(ruta["duracion_segundos"], tiempos) + _normalizar(ruta["riesgo"], riesgos)
+
+        min(resto, key=balance)["rol"] = "mixta"
+    segura["rol"] = "segura"
+    rapida["rol"] = "rapida"
+    orden = {"segura": 0, "mixta": 1, "rapida": 2}
+    return sorted((ruta for ruta in rutas if ruta.get("rol")), key=lambda ruta: orden[ruta["rol"]])
+
+
+def textos(ruta: dict) -> tuple[str, str, str]:
+    rol = ruta.get("rol")
+    altas = int(ruta.get("zonas_altas") or 0)
+    medias = int(ruta.get("zonas_medias") or 0)
+    if rol == "rapida":
+        detalle = (
+            "Sin zonas de riesgo alto"
+            if altas == 0 and medias == 0
+            else f"Cruza {altas} zona{'s' if altas != 1 else ''} alta y {medias} media"
+        )
+        return "Más directa", "Mayor exposición", detalle
+    if rol == "mixta":
+        return (
+            "Mixta",
+            "Equilibrio",
+            f"Mezcla tiempo y exposición · {altas} alta, {medias} media",
+        )
+    if altas == 0 and medias == 0:
+        detalle = "0 zonas saltadas en el trayecto"
+    elif altas == 0:
+        detalle = f"Sin zonas altas · cruza {medias} media"
+    else:
+        detalle = f"La de menor riesgo · {altas} zona alta"
+    return "Recomendada", "Menor exposición", detalle
+
+
+def _normalizar(valor: float, valores: list[float]) -> float:
+    piso = min(valores)
+    techo = max(valores)
+    if techo <= piso:
+        return 0.0
+    return (valor - piso) / (techo - piso)
+
+
+def _pasos(route: dict) -> list[dict]:
+    pasos = []
+    for leg in route.get("legs") or []:
+        for step in leg.get("steps") or []:
+            maneuver = step.get("maneuver") or {}
+            instruccion = str(maneuver.get("instruction") or "").strip()
+            if not instruccion:
+                continue
+            lugar = maneuver.get("location") or [None, None]
+            pasos.append(
+                {
+                    "instruccion": instruccion,
+                    "calle": str(step.get("name") or "").strip(),
+                    "distancia_metros": float(step.get("distance") or 0),
+                    "duracion_segundos": float(step.get("duration") or 0),
+                    "lng": lugar[0] if len(lugar) > 1 else None,
+                    "lat": lugar[1] if len(lugar) > 1 else None,
+                }
+            )
+    return pasos
+
+
+def _coordenadas(route: dict) -> list[list[float]]:
+    geometry = route.get("geometry") or {}
+    crudas = geometry.get("coordinates") or []
+    coordenadas = []
+    for par in crudas:
+        if isinstance(par, list) and len(par) >= 2:
+            coordenadas.append([float(par[0]), float(par[1])])
+    return coordenadas
+
+
+def desvio(origen: tuple[float, float], destino: tuple[float, float], lado: int, distancia_m: float = 700) -> tuple[float, float]:
+    medio_lng = (origen[0] + destino[0]) / 2
+    medio_lat = (origen[1] + destino[1]) / 2
+    cos = math.cos(math.radians(medio_lat)) or 1
+    metros_x = (destino[0] - origen[0]) * 111_320 * cos
+    metros_y = (destino[1] - origen[1]) * 111_320
+    norma = math.hypot(metros_x, metros_y) or 1
+    perpendicular_x = -metros_y / norma
+    perpendicular_y = metros_x / norma
+    desplazamiento_x = lado * distancia_m * perpendicular_x
+    desplazamiento_y = lado * distancia_m * perpendicular_y
+    return (
+        medio_lng + desplazamiento_x / (111_320 * cos),
+        medio_lat + desplazamiento_y / 111_320,
+    )
+
+
+def _parecida(una: dict, otra: dict) -> bool:
+    return (
+        abs(una["duracion_segundos"] - otra["duracion_segundos"]) < 25
+        and abs(una["distancia_metros"] - otra["distancia_metros"]) < 120
+    )
+
+
+def pedir_caminos(token: str, puntos: list[tuple[float, float]], perfil: str) -> list[dict]:
+    trazo = ";".join(f"{lng:.6f},{lat:.6f}" for lng, lat in puntos)
+    query = urllib.parse.urlencode(
+        {
+            "alternatives": "true",
+            "geometries": "geojson",
+            "overview": "full",
+            "steps": "true",
+            "language": "es",
+            "access_token": token,
+        }
+    )
+    url = f"https://api.mapbox.com/directions/v5/mapbox/{perfil}/{trazo}?{query}"
+    pedido = urllib.request.Request(url, headers={"User-Agent": "sigis"})
+    try:
+        with urllib.request.urlopen(pedido, timeout=20) as respuesta:
+            cuerpo = json.loads(respuesta.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detalle = exc.read().decode("utf-8", errors="replace")
+        try:
+            mensaje = json.loads(detalle).get("message") or detalle
+        except json.JSONDecodeError:
+            mensaje = detalle
+        raise RuntimeError(mensaje or f"Mapbox respondió {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"No llegué a Mapbox. {exc.reason}") from exc
+    if cuerpo.get("code") not in (None, "Ok"):
+        if cuerpo.get("code") == "NoRoute":
+            raise RuntimeError("No hay un camino entre esos dos puntos.")
+        raise RuntimeError(cuerpo.get("message") or "Mapbox no pudo trazar la ruta.")
+    rutas = []
+    for route in cuerpo.get("routes") or []:
+        coordenadas = _coordenadas(route)
+        if len(coordenadas) < 2:
+            continue
+        rutas.append(
+            {
+                "distancia_metros": float(route.get("distance") or 0),
+                "duracion_segundos": float(route.get("duration") or 0),
+                "coordenadas": coordenadas,
+                "pasos": _pasos(route),
+            }
+        )
+    if not rutas:
+        raise RuntimeError("Mapbox no devolvió un camino.")
+    return rutas[:3]
+
+
+def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str) -> dict:
+    muestras = muestrear(coordenadas)
+    if not muestras:
+        raise RuntimeError("La ruta no tiene trazo.")
+    ids = list(range(len(muestras)))
+    lngs = [muestra["lng"] for muestra in muestras]
+    lats = [muestra["lat"] for muestra in muestras]
+    cur.execute(
+        """
+        WITH puntos AS (
+          SELECT i, ST_SetSRID(ST_MakePoint(lng, lat), 4326) AS geom
+          FROM unnest(%s::int[], %s::float8[], %s::float8[]) AS p(i, lng, lat)
+        )
+        SELECT
+          p.i,
+          v.id AS tramo_id,
+          ST_Distance(v.geom::geography, p.geom::geography) AS distancia_m,
+          d.indice_0_1,
+          d.nivel_4
+        FROM puntos p
+        JOIN LATERAL (
+          SELECT c.id, c.geom
+          FROM red_vial_osm_rm_clasificada c
+          ORDER BY c.geom <-> p.geom
+          LIMIT 1
+        ) v ON true
+        LEFT JOIN indice_tramo_ventana_rm d
+          ON d.tramo_id = v.id
+         AND d.tipo_dia = %s
+         AND d.franja_horaria = %s
+        ORDER BY p.i
+        """,
+        (ids, lngs, lats, tipo_dia, franja),
+    )
+    por_indice = {int(fila["i"]): fila for fila in cur.fetchall()}
+    for i, muestra in enumerate(muestras):
+        fila = por_indice.get(i) or {}
+        distancia = float(fila["distancia_m"]) if fila.get("distancia_m") is not None else 1e9
+        muestra["distancia_m"] = distancia
+        if distancia <= UMBRAL_METROS and fila.get("indice_0_1") is not None:
+            muestra["indice"] = float(fila["indice_0_1"])
+            muestra["nivel"] = fila.get("nivel_4") or "bajo"
+            muestra["tramo_id"] = int(fila["tramo_id"]) if fila.get("tramo_id") is not None else None
+        else:
+            muestra["indice"] = 0.0
+            muestra["nivel"] = "bajo"
+            muestra["tramo_id"] = None
+        muestra["color"] = nivel_color(muestra["nivel"])
+    resumen = resumir_muestras(muestras)
+    return {
+        "riesgo": resumen["riesgo"],
+        "zonas_altas": resumen["zonas_altas"],
+        "zonas_medias": resumen["zonas_medias"],
+        "tramos": pintar(coordenadas, muestras),
+    }
+
+
+def calcular_opciones(
+    *,
+    origen_lng: float,
+    origen_lat: float,
+    destino_lng: float,
+    destino_lat: float,
+    perfil: str,
+    conninfo: str,
+    token: str,
+    ahora: datetime | None = None,
+) -> dict:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    perfil = (perfil or "auto").strip().lower()
+    if perfil not in {"auto", "pie"}:
+        return {"ok": False, "paso": "filtro", "detalle": "Perfil inválido. Usá auto o pie."}
+    for valor, nombre in (
+        (origen_lng, "origen"),
+        (destino_lng, "destino"),
+    ):
+        if valor < -180 or valor > 180:
+            return {"ok": False, "paso": "filtro", "detalle": f"Longitud de {nombre} fuera de rango."}
+    for valor, nombre in (
+        (origen_lat, "origen"),
+        (destino_lat, "destino"),
+    ):
+        if valor < -90 or valor > 90:
+            return {"ok": False, "paso": "filtro", "detalle": f"Latitud de {nombre} fuera de rango."}
+    if not token:
+        return {
+            "ok": False,
+            "paso": "mapbox",
+            "detalle": "Falta ACCESSTOKEN en servidor/.env para calcular las rutas.",
+        }
+
+    momento = ahora or datetime.now().astimezone()
+    tipo_dia, franja = ventana_temporal(momento)
+    mapas = ["walking"] if perfil == "pie" else ["driving-traffic", "driving"]
+    extremos = [(origen_lng, origen_lat), (destino_lng, destino_lat)]
+    caminos = None
+    codigo_usado = mapas[0]
+    error = None
+    for codigo in mapas:
+        try:
+            caminos = pedir_caminos(token, extremos, codigo)
+            codigo_usado = codigo
+            break
+        except RuntimeError as exc:
+            error = str(exc)
+    if not caminos:
+        return {"ok": False, "paso": "mapbox", "detalle": error or "No pude trazar la ruta."}
+    if len(caminos) < 3:
+        for lado in (1, -1):
+            if len(caminos) >= 3:
+                break
+            via = desvio(extremos[0], extremos[1], lado)
+            try:
+                extra = pedir_caminos(token, [extremos[0], via, extremos[1]], codigo_usado)
+            except RuntimeError:
+                continue
+            for candidato in extra:
+                if any(_parecida(candidato, existente) for existente in caminos):
+                    continue
+                caminos.append(candidato)
+                break
+
+    try:
+        conn = psycopg.connect(conninfo)
+    except Exception as exc:
+        return {"ok": False, "paso": "postgres", "detalle": f"No se pudo conectar a la base. {exc}"}
+
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '40s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT version_indice, COUNT(*)::int AS n
+                    FROM indice_tramo_ventana_rm
+                    WHERE tipo_dia = %s AND franja_horaria = %s
+                    GROUP BY version_indice
+                    """,
+                    (tipo_dia, franja),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return {
+                    "ok": False,
+                    "paso": "tabla",
+                    "detalle": "Falta indice_tramo_ventana_rm. Ejecutá el índice histórico de la fase 1.",
+                }
+            fila_indice = cur.fetchone() or {}
+            if not fila_indice.get("n"):
+                return {
+                    "ok": False,
+                    "paso": "datos",
+                    "detalle": "No hay índice de riesgo 2022-2025 para esta ventana.",
+                }
+            version_indice = fila_indice.get("version_indice") or "rm_2022_2025"
+            puntuadas = []
+            for camino in caminos:
+                puntaje = puntuar_ruta(cur, camino["coordenadas"], tipo_dia, franja)
+                puntuadas.append({**camino, **puntaje})
+    finally:
+        conn.close()
+
+    elegidas = asignar_roles(puntuadas)
+    opciones = []
+    for ruta in elegidas:
+        etiqueta, subtitulo, detalle = textos(ruta)
+        opciones.append(
+            {
+                "rol": ruta["rol"],
+                "etiqueta": etiqueta,
+                "subtitulo": subtitulo,
+                "detalle": detalle,
+                "duracion_segundos": ruta["duracion_segundos"],
+                "distancia_metros": ruta["distancia_metros"],
+                "riesgo": round(float(ruta["riesgo"]), 4),
+                "indice_0_100": round(100 * float(ruta["riesgo"]), 1),
+                "zonas_altas": ruta["zonas_altas"],
+                "zonas_medias": ruta["zonas_medias"],
+                "pasos": ruta["pasos"],
+                "tramos": ruta["tramos"],
+            }
+        )
+    return {
+        "ok": True,
+        "paso": "listo",
+        "detalle": "Rutas puntuadas con el índice de riesgo 2022-2025.",
+        "perfil": perfil,
+        "ventana": {
+            "tipo_dia": tipo_dia,
+            "franja_horaria": franja,
+            "anios": "2022-2025",
+            "version": version_indice,
+        },
+        "opciones": opciones,
+    }

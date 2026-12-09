@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
 from .red import RedError, obtener_red, planificar_puntos, precargar
+from .rutas_riesgo import calcular_opciones
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -411,6 +412,28 @@ def red_ruta(
         return _paso("red", str(exc))
     except Exception as exc:
         return _paso("red", f"No pude armar el recorrido RED. {exc}")
+
+
+@app.get("/rutas/opciones")
+def rutas_opciones(
+    origen_lng: float,
+    origen_lat: float,
+    destino_lng: float,
+    destino_lat: float,
+    perfil: str = Query(default="auto"),
+) -> dict:
+    """Hasta tres caminos (segura, mixta y rápida) puntuados con el índice 2022-2025."""
+    return calcular_opciones(
+        origen_lng=origen_lng,
+        origen_lat=origen_lat,
+        destino_lng=destino_lng,
+        destino_lat=destino_lat,
+        perfil=perfil,
+        conninfo=conninfo(),
+        token=os.getenv("ACCESSTOKEN") or os.getenv("MAPBOX_TOKEN") or "",
+    )
+
+
 @app.get("/siniestros/resumen")
 def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025)) -> dict:
     """Métricas rápidas para dashboard inicial."""
