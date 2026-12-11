@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
-import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart';
+import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' hide Size;
 import 'package:sigis/navegacion.dart';
 import 'package:sigis/rutas.dart';
 
@@ -632,7 +632,8 @@ class _ConexionPageState extends State<ConexionPage> {
       _errorResumenZona = null;
     });
     try {
-      final radio = propiedades['agrupado'] == true ? '700' : '350';
+      final radio = propiedades['radio']?.toString() ??
+          (propiedades['agrupado'] == true ? '700' : '350');
       final uri = Uri.parse('$_apiBase/siniestros/zona/resumen').replace(
         queryParameters: {
           'lng': lng.toString(),
@@ -683,6 +684,31 @@ class _ConexionPageState extends State<ConexionPage> {
     return _montaje ??= _montarCapas(mapa);
   }
 
+  Future<void> _ponerRellenoBajoLasCalles(MapboxMap mapa) async {
+    const rellenos = [
+      'siniestros-relleno-bajo',
+      'siniestros-relleno-medio',
+      'siniestros-relleno-alto',
+    ];
+    for (final id in rellenos) {
+      try {
+        await mapa.moveStyleLayer(id, LayerPosition(below: 'tunnel-minor-case'));
+      } catch (_) {}
+    }
+    const agua = [
+      'waterway-shadow',
+      'water-shadow',
+      'waterway',
+      'water',
+      'water-depth',
+    ];
+    for (final id in agua) {
+      try {
+        await mapa.moveStyleLayer(id, LayerPosition(below: 'tunnel-minor-case'));
+      } catch (_) {}
+    }
+  }
+
   Future<void> _montarCapas(MapboxMap mapa) async {
     if (_capasListas) {
       return;
@@ -728,114 +754,45 @@ class _ConexionPageState extends State<ConexionPage> {
       ),
     );
     await mapa.addLayer(
-      CircleLayer(
-        id: 'siniestros-grupos',
+      FillLayer(
+        id: 'siniestros-relleno-bajo',
         sourceId: 'siniestros',
         filter: const [
           '==',
-          ['get', 'agrupado'],
-          true,
+          ['get', 'nivel_zona'],
+          'bajo',
         ],
-        circleColorExpression: const [
-          'match',
-          ['get', 'tipo_grupo'],
-          'colision',
-          '#2563EB',
-          'choque',
-          '#F59E0B',
-          'atropello',
-          '#DC2626',
-          'caida',
-          '#7C3AED',
-          'volcamiento',
-          '#0D9488',
-          '#6B7280',
-        ],
-        circleStrokeWidth: 2,
-        circleStrokeColor: 0xFFFFFFFF,
-        circleRadiusExpression: const [
-          'interpolate',
-          ['linear'],
-          ['get', 'cantidad'],
-          1,
-          8,
-          100,
-          14,
-          10000,
-          22,
-          200000,
-          34,
-        ],
+        fillColor: 0xFFD7E7DE,
+        fillOpacity: 0.86,
       ),
     );
     await mapa.addLayer(
-      CircleLayer(
-        id: 'siniestros-puntos',
+      FillLayer(
+        id: 'siniestros-relleno-medio',
         sourceId: 'siniestros',
         filter: const [
           '==',
-          ['get', 'agrupado'],
-          false,
+          ['get', 'nivel_zona'],
+          'medio',
         ],
-        circleRadiusExpression: const [
-          'case',
-          ['>', ['to-number', ['get', 'fallecidos']], 0],
-          8.2,
-          6.0,
-        ],
-        circleOpacityExpression: const [
-          'case',
-          ['>', ['to-number', ['get', 'fallecidos']], 0],
-          1.0,
-          0.82,
-        ],
-        circleStrokeWidthExpression: const [
-          'case',
-          ['>', ['to-number', ['get', 'fallecidos']], 0],
-          2.8,
-          1.1,
-        ],
-        circleStrokeColorExpression: const [
-          'case',
-          ['>', ['to-number', ['get', 'fallecidos']], 0],
-          '#7F1D1D',
-          '#FFFFFF',
-        ],
-        circleColorExpression: const [
-          'match',
-          ['get', 'tipo_grupo'],
-          'colision',
-          '#2563EB',
-          'choque',
-          '#F59E0B',
-          'atropello',
-          '#DC2626',
-          'caida',
-          '#7C3AED',
-          'volcamiento',
-          '#0D9488',
-          '#6B7280',
-        ],
+        fillColor: 0xFFE7D3A4,
+        fillOpacity: 0.86,
       ),
     );
     await mapa.addLayer(
-      SymbolLayer(
-        id: 'siniestros-cuentas',
+      FillLayer(
+        id: 'siniestros-relleno-alto',
         sourceId: 'siniestros',
         filter: const [
           '==',
-          ['get', 'agrupado'],
-          true,
+          ['get', 'nivel_zona'],
+          'alto',
         ],
-        textFieldExpression: const ['get', 'etiqueta'],
-        textSize: 12,
-        textColor: 0xFFFFFFFF,
-        textHaloColor: 0xFF7C2D12,
-        textHaloWidth: 1,
-        textAllowOverlap: true,
-        textIgnorePlacement: true,
+        fillColor: 0xFFE7B2A6,
+        fillOpacity: 0.86,
       ),
     );
+    await _ponerRellenoBajoLasCalles(mapa);
     mapa.addInteraction(
       TapInteraction(
         FeaturesetDescriptor(layerId: 'indice-tramos-lineas'),
@@ -845,23 +802,23 @@ class _ConexionPageState extends State<ConexionPage> {
     );
     mapa.addInteraction(
       TapInteraction(
-        FeaturesetDescriptor(layerId: 'siniestros-grupos'),
+        FeaturesetDescriptor(layerId: 'siniestros-relleno-bajo'),
         (feature, _) => _elegir(feature.properties),
-        radius: 16,
+        radius: 8,
       ),
     );
     mapa.addInteraction(
       TapInteraction(
-        FeaturesetDescriptor(layerId: 'siniestros-puntos'),
+        FeaturesetDescriptor(layerId: 'siniestros-relleno-medio'),
         (feature, _) => _elegir(feature.properties),
-        radius: 16,
+        radius: 8,
       ),
     );
     mapa.addInteraction(
       TapInteraction(
-        FeaturesetDescriptor(layerId: 'siniestros-cuentas'),
+        FeaturesetDescriptor(layerId: 'siniestros-relleno-alto'),
         (feature, _) => _elegir(feature.properties),
-        radius: 16,
+        radius: 12,
       ),
     );
     final fuenteRutas = GeoJsonSource(
@@ -1573,7 +1530,7 @@ class _ConexionPageState extends State<ConexionPage> {
               Text(_errorResumenZona!, style: theme.textTheme.bodySmall)
             else if (resumenZona == null)
               Text(
-                'Toca un punto del mapa para ver frecuencia, tipo, causa y horarios de mayor riesgo.',
+                'Toca un recuadro del mapa para ver frecuencia, tipo, causa y horarios de mayor riesgo.',
                 style: theme.textTheme.bodySmall,
               )
             else
@@ -1664,10 +1621,8 @@ class _ConexionPageState extends State<ConexionPage> {
       : (marcas == null
           ? null
           : marcas.agrupados
-          ? 'Los círculos naranjos agrupan puntos cercanos. Acercá el mapa para verlos por separado.'
-          : marcas.recorte
-          ? 'Hay más puntos en la zona. Acercá un poco más para verlos todos.'
-          : 'Color del punto: tipo de siniestro. Grande con borde burdeo = hubo fallecidos. Pequeño con borde blanco = solo lesionados.');
+          ? 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros. El agua y las calles quedan libres.'
+          : 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros.');
     return Material(
       elevation: 3,
       borderRadius: BorderRadius.circular(16),
@@ -1698,34 +1653,13 @@ class _ConexionPageState extends State<ConexionPage> {
             ],
             if (!_modoIndice) ...[
               const SizedBox(height: 6),
-              Wrap(
+              const Wrap(
                 spacing: 8,
                 runSpacing: 6,
-                children: const [
-                  _TagTipo(color: Color(0xFF2563EB), texto: 'Colisión'),
-                  _TagTipo(color: Color(0xFFF59E0B), texto: 'Choque'),
-                  _TagTipo(color: Color(0xFFDC2626), texto: 'Atropello'),
-                  _TagTipo(color: Color(0xFF7C3AED), texto: 'Caída'),
-                  _TagTipo(color: Color(0xFF0D9488), texto: 'Volcamiento'),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: const [
-                  _TagEstado(
-                    colorRelleno: Color(0xFF6B7280),
-                    colorBorde: Color(0xFF7F1D1D),
-                    grueso: 2.6,
-                    texto: 'Con fallecidos',
-                  ),
-                  _TagEstado(
-                    colorRelleno: Color(0xFF6B7280),
-                    colorBorde: Colors.white,
-                    grueso: 1.2,
-                    texto: 'Solo lesionados',
-                  ),
+                children: [
+                  _MuestraZona(color: Color(0xFFE7B2A6), texto: 'Alto · con fallecidos'),
+                  _MuestraZona(color: Color(0xFFE7D3A4), texto: 'Medio · solo lesionados'),
+                  _MuestraZona(color: Color(0xFFD7E7DE), texto: 'Sin siniestros'),
                 ],
               ),
             ],
@@ -1789,7 +1723,7 @@ class _ConexionPageState extends State<ConexionPage> {
                       )
                     else if (resumenZona == null)
                       Text(
-                        'Toca un punto o una zona para ver un resumen claro: frecuencia, tipo predominante, causa principal y horarios de mayor riesgo.',
+                        'Toca un recuadro para ver un resumen claro: frecuencia, tipo predominante, causa principal y horarios de mayor riesgo.',
                         style: Theme.of(context).textTheme.bodySmall,
                       )
                     else
@@ -2024,8 +1958,8 @@ class _Dato extends StatelessWidget {
   }
 }
 
-class _TagTipo extends StatelessWidget {
-  const _TagTipo({required this.color, required this.texto});
+class _MuestraZona extends StatelessWidget {
+  const _MuestraZona({required this.color, required this.texto});
 
   final Color color;
   final String texto;
@@ -2035,58 +1969,19 @@ class _TagTipo extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
+        color: const Color(0xFFF7F5F0),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withOpacity(0.35)),
+        border: Border.all(color: const Color(0xFFE4E0D8)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 6),
-          Text(texto, style: const TextStyle(fontSize: 12)),
-        ],
-      ),
-    );
-  }
-}
-
-class _TagEstado extends StatelessWidget {
-  const _TagEstado({
-    required this.colorRelleno,
-    required this.colorBorde,
-    required this.grueso,
-    required this.texto,
-  });
-
-  final Color colorRelleno;
-  final Color colorBorde;
-  final double grueso;
-  final String texto;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF3F4F6),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0xFFD1D5DB)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 10,
-            height: 10,
+            width: 18,
+            height: 12,
             decoration: BoxDecoration(
-              color: colorRelleno,
-              shape: BoxShape.circle,
-              border: Border.all(color: colorBorde, width: grueso),
+              color: color,
+              borderRadius: BorderRadius.circular(2),
             ),
           ),
           const SizedBox(width: 6),
