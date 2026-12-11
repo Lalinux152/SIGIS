@@ -153,10 +153,12 @@ def _etiqueta(cantidad: int) -> str:
 
 def _celda(zoom: float, en_vista: int) -> float | None:
     """Tamaño de grilla en grados. None pide un punto por siniestro."""
-    if zoom >= 13 and en_vista <= 5000:
+    # En ciudad, mostrar puntos individuales con más facilidad para evitar
+    # agrupaciones demasiado densas.
+    if zoom >= 12.5 and en_vista <= 15000:
         return None
     ancho = 360.0 / (2 ** min(max(zoom, 0.0), 22.0))
-    return max(ancho / 8.0, 0.01)
+    return max(ancho / 12.0, 0.002)
 
 
 def _envelopes(oeste: float, sur: float, este: float, norte: float) -> list[tuple[float, float, float, float]]:
@@ -203,6 +205,23 @@ def _direccion(fila: dict) -> str:
     if base:
         return base
     return comuna or _texto(fila.get("region")) or "sin dirección"
+
+
+def _tipo_grupo(tipo: str | None) -> str:
+    txt = (tipo or "").strip().lower()
+    if not txt:
+        return "otro"
+    if "atrop" in txt:
+        return "atropello"
+    if "colision" in txt or "colisión" in txt:
+        return "colision"
+    if "choque" in txt:
+        return "choque"
+    if "caida" in txt or "caída" in txt:
+        return "caida"
+    if "volcam" in txt:
+        return "volcamiento"
+    return "otro"
 
 
 def _feature(lng: float, lat: float, propiedades: dict) -> dict:
@@ -323,6 +342,8 @@ def siniestros(
                                     "cantidad": 1,
                                     "fallecidos": fila["fallecidos"],
                                     "etiqueta": "",
+                                    "tipo_predominante": fila["tipo"],
+                                    "tipo_grupo": _tipo_grupo(fila["tipo"]),
                                     "lng": fila["lng"],
                                     "lat": fila["lat"],
                                     "direccion": direccion,
@@ -340,15 +361,49 @@ def siniestros(
                 for caja in cajas:
                     cur.execute(
                         """
-                        SELECT COUNT(*)::int AS cantidad,
-                               COALESCE(SUM(fallecidos), 0)::int AS fallecidos,
-                               AVG(longitud)::float8 AS lng,
-                               AVG(latitud)::float8 AS lat
-                        FROM siniestros
-                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                        GROUP BY ST_SnapToGrid(geom, %s, %s)
+                                                WITH base AS (
+                                                    SELECT
+                                                        ST_X(ST_SnapToGrid(geom, %s, %s))::float8 AS gx,
+                                                        ST_Y(ST_SnapToGrid(geom, %s, %s))::float8 AS gy,
+                                                        COALESCE(NULLIF(tipo_siniestro, ''), 'Sin tipo') AS tipo,
+                                                        COALESCE(fallecidos, 0)::int AS fallecidos,
+                                                        longitud,
+                                                        latitud
+                                                    FROM siniestros
+                                                    WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
+                                                ),
+                                                agg AS (
+                                                    SELECT
+                                                        gx,
+                                                        gy,
+                                                        COUNT(*)::int AS cantidad,
+                                                        COALESCE(SUM(fallecidos), 0)::int AS fallecidos,
+                                                        AVG(longitud)::float8 AS lng,
+                                                        AVG(latitud)::float8 AS lat
+                                                    FROM base
+                                                    GROUP BY gx, gy
+                                                ),
+                                                tipo_top AS (
+                                                    SELECT DISTINCT ON (gx, gy)
+                                                        gx,
+                                                        gy,
+                                                        tipo AS tipo_predominante,
+                                                        COUNT(*)::int AS n_tipo
+                                                    FROM base
+                                                    GROUP BY gx, gy, tipo
+                                                    ORDER BY gx, gy, COUNT(*) DESC, tipo
+                                                )
+                                                SELECT
+                                                    a.cantidad,
+                                                    a.fallecidos,
+                                                    a.lng,
+                                                    a.lat,
+                                                    t.tipo_predominante,
+                                                    t.n_tipo
+                                                FROM agg a
+                                                JOIN tipo_top t USING (gx, gy)
                         """,
-                        (*caja, celda, celda),
+                                                (celda, celda, celda, celda, *caja),
                     )
                     for fila in cur.fetchall():
                         if fila["lng"] is None or fila["lat"] is None:
@@ -371,12 +426,15 @@ def siniestros(
                                 "cantidad": cantidad,
                                 "fallecidos": fila["fallecidos"],
                                 "etiqueta": _etiqueta(cantidad),
+                                    "tipo_predominante": fila["tipo_predominante"],
+                                    "tipo_grupo": _tipo_grupo(fila["tipo_predominante"]),
                                 "lng": fila["lng"],
                                 "lat": fila["lat"],
                                 "direccion": "",
                                 "titulo": f"{cantidad} siniestros",
                                 "detalle": (
-                                    "Zona agrupada. Acercá el mapa para ver cada siniestro."
+                                        f"Zona agrupada. Tipo predominante: {fila['tipo_predominante']} "
+                                        f"({fila['n_tipo']}). Acercá el mapa para ver cada siniestro."
                                 ),
                             },
                         )
@@ -522,6 +580,150 @@ def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025))
             }
     finally:
         conn.close()
+
+
+@app.get("/siniestros/zona/resumen")
+def siniestros_zona_resumen(
+        lng: float,
+        lat: float,
+        radio_m: int = Query(default=500, ge=100, le=5000),
+) -> dict:
+        """Resumen local alrededor de un punto para panel informativo de zona."""
+        if lng < -180 or lng > 180:
+                return _paso("filtro", "Longitud fuera de rango.")
+        if lat < -90 or lat > 90:
+                return _paso("filtro", "Latitud fuera de rango.")
+
+        try:
+                conn = psycopg.connect(conninfo())
+        except Exception as exc:
+                return _paso("postgres", _detalle_postgres(exc))
+
+        try:
+                with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute("SET statement_timeout = '20s'")
+                        try:
+                                cur.execute(
+                                        """
+                                        WITH zona AS (
+                                            SELECT *
+                                            FROM siniestros s
+                                            WHERE ST_DWithin(
+                                                s.geom::geography,
+                                                ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                                                %s
+                                            )
+                                        )
+                                        SELECT COUNT(*)::int AS total
+                                        FROM zona
+                                        """,
+                                        (lng, lat, radio_m),
+                                )
+                        except psycopg.errors.UndefinedTable:
+                                conn.rollback()
+                                return _paso(
+                                        "tabla",
+                                        "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql y servidor/scripts/cargar_siniestros.py.",
+                                )
+
+                        total = (cur.fetchone() or {}).get("total") or 0
+                        if total == 0:
+                                return {
+                                        "ok": True,
+                                        "paso": "listo",
+                                        "detalle": "Sin siniestros en el radio consultado.",
+                                        "filtros": {"lng": lng, "lat": lat, "radio_m": radio_m},
+                                        "frecuencia": 0,
+                                        "tipo_predominante": "Sin datos",
+                                        "causa_principal": "Sin datos",
+                                        "horarios_mayor_riesgo": [],
+                                }
+
+                        cur.execute(
+                                """
+                                WITH zona AS (
+                                    SELECT *
+                                    FROM siniestros s
+                                    WHERE ST_DWithin(
+                                        s.geom::geography,
+                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                                        %s
+                                    )
+                                )
+                                SELECT COALESCE(NULLIF(tipo_siniestro, ''), 'Sin tipo') AS tipo,
+                                             COUNT(*)::int AS n
+                                FROM zona
+                                GROUP BY 1
+                                ORDER BY n DESC
+                                LIMIT 1
+                                """,
+                                (lng, lat, radio_m),
+                        )
+                        tipo_row = cur.fetchone() or {}
+
+                        cur.execute(
+                                """
+                                WITH zona AS (
+                                    SELECT *
+                                    FROM siniestros s
+                                    WHERE ST_DWithin(
+                                        s.geom::geography,
+                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                                        %s
+                                    )
+                                )
+                                SELECT COALESCE(NULLIF(causa_nueva, ''), NULLIF(causa, ''), 'Sin causa') AS causa,
+                                             COUNT(*)::int AS n
+                                FROM zona
+                                GROUP BY 1
+                                ORDER BY n DESC
+                                LIMIT 1
+                                """,
+                                (lng, lat, radio_m),
+                        )
+                        causa_row = cur.fetchone() or {}
+
+                        cur.execute(
+                                """
+                                WITH zona AS (
+                                    SELECT *
+                                    FROM siniestros s
+                                    WHERE ST_DWithin(
+                                        s.geom::geography,
+                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                                        %s
+                                    )
+                                ), franjas AS (
+                                    SELECT CASE
+                                                     WHEN hora_aprox BETWEEN 6 AND 11 THEN '06_11 (manana)'
+                                                     WHEN hora_aprox BETWEEN 12 AND 17 THEN '12_17 (tarde)'
+                                                     WHEN hora_aprox BETWEEN 18 AND 21 THEN '18_21 (noche)'
+                                                     ELSE '22_05 (madrugada)'
+                                                 END AS franja
+                                    FROM zona
+                                )
+                                SELECT franja, COUNT(*)::int AS n
+                                FROM franjas
+                                GROUP BY franja
+                                ORDER BY n DESC, franja
+                                LIMIT 2
+                                """,
+                                (lng, lat, radio_m),
+                        )
+                        horarios = cur.fetchall()
+
+                        return {
+                                "ok": True,
+                                "paso": "listo",
+                                "detalle": "Resumen de siniestros en zona local.",
+                                "filtros": {"lng": lng, "lat": lat, "radio_m": radio_m},
+                                "frecuencia": total,
+                                "tipo_predominante": tipo_row.get("tipo") or "Sin tipo",
+                                "causa_principal": causa_row.get("causa") or "Sin causa",
+                                "horarios_mayor_riesgo": horarios,
+                        }
+        finally:
+                conn.close()
 
 
 @app.get("/indice")

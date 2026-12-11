@@ -188,6 +188,42 @@ class ResumenIndice {
   }
 }
 
+class ResumenZona {
+  const ResumenZona({
+    required this.frecuencia,
+    required this.tipoPredominante,
+    required this.causaPrincipal,
+    required this.horariosMayorRiesgo,
+  });
+
+  final int frecuencia;
+  final String tipoPredominante;
+  final String causaPrincipal;
+  final List<String> horariosMayorRiesgo;
+
+  factory ResumenZona.fromJson(Map<String, dynamic> json) {
+    final horariosRaw = json['horarios_mayor_riesgo'];
+    final horarios = <String>[];
+    if (horariosRaw is List) {
+      for (final item in horariosRaw) {
+        if (item is Map<String, dynamic>) {
+          final franja = item['franja']?.toString() ?? '';
+          final n = (item['n'] as num?)?.toInt() ?? 0;
+          if (franja.isNotEmpty) {
+            horarios.add('$franja ($n)');
+          }
+        }
+      }
+    }
+    return ResumenZona(
+      frecuencia: (json['frecuencia'] as num?)?.toInt() ?? 0,
+      tipoPredominante: json['tipo_predominante']?.toString() ?? 'Sin tipo',
+      causaPrincipal: json['causa_principal']?.toString() ?? 'Sin causa',
+      horariosMayorRiesgo: horarios,
+    );
+  }
+}
+
 class SigisApp extends StatelessWidget {
   const SigisApp({super.key, this.autocomprobar = true});
 
@@ -222,7 +258,7 @@ class ConexionPage extends StatefulWidget {
 class _ConexionPageState extends State<ConexionPage> {
   static final CameraViewportState _vistaMundo = CameraViewportState(
     center: Point(coordinates: Position(-70.65, -33.45)),
-    zoom: 11,
+    zoom: 13.0,
   );
 
   late final String _apiBase = resolverApiBase();
@@ -240,6 +276,10 @@ class _ConexionPageState extends State<ConexionPage> {
   int? _indiceDevueltos;
   ResumenIndice? _resumenIndice;
   String? _errorResumenIndice;
+  ResumenZona? _resumenZona;
+  bool _cargandoResumenZona = false;
+  String? _errorResumenZona;
+  int _pedidoResumenZona = 0;
   String _tipoDiaIndice = 'laboral';
   String _franjaIndice = '06_11';
   String? _seleccionTitulo;
@@ -269,15 +309,75 @@ class _ConexionPageState extends State<ConexionPage> {
   bool _navegando = false;
   String? _errorRuta;
   GeoJsonSource? _fuenteRutas;
+  bool _ubicacionInicialIntentada = false;
+  geo.Position? _ultimaPosicionCamara;
+  DateTime? _ultimaCamaraNav;
 
   @override
   void initState() {
     super.initState();
     if (widget.autocomprobar) {
       _comprobar();
-      _cargarSiniestros(mundo: true);
       _cargarResumenIndice();
     }
+  }
+
+  Future<void> _centrarInicioInteligente() async {
+    if (_ubicacionInicialIntentada) {
+      return;
+    }
+    _ubicacionInicialIntentada = true;
+
+    geo.Position? posicion;
+    var nombre = 'Última ubicación conocida';
+    var detalle = 'Tomada del dispositivo';
+
+    try {
+      final servicio = await geo.Geolocator.isLocationServiceEnabled();
+      if (servicio) {
+        var permiso = await geo.Geolocator.checkPermission();
+        if (permiso == geo.LocationPermission.denied) {
+          permiso = await geo.Geolocator.requestPermission();
+        }
+        final permitido = permiso == geo.LocationPermission.whileInUse ||
+            permiso == geo.LocationPermission.always;
+        if (permitido) {
+          posicion = await geo.Geolocator.getCurrentPosition(
+            locationSettings: const geo.LocationSettings(
+              accuracy: geo.LocationAccuracy.high,
+            ),
+            timeLimit: const Duration(seconds: 6),
+          );
+          nombre = 'Tu ubicación';
+          detalle = 'Ubicación actual';
+        }
+      }
+    } catch (_) {
+      posicion = null;
+    }
+
+    posicion ??= await geo.Geolocator.getLastKnownPosition();
+    if (posicion != null) {
+      final marca = posicion.timestamp;
+      if (marca != null && DateTime.now().difference(marca) > const Duration(hours: 24)) {
+        posicion = null;
+      }
+    }
+
+    if (posicion != null) {
+      _origenNav = Lugar(
+        nombre: nombre,
+        detalle: detalle,
+        lng: posicion.longitude,
+        lat: posicion.latitude,
+        esAqui: true,
+      );
+      await _volar(posicion.longitude, posicion.latitude, 13.0);
+      _cargarSiniestros();
+      return;
+    }
+
+    _cargarSiniestros();
   }
 
   @override
@@ -520,6 +620,50 @@ class _ConexionPageState extends State<ConexionPage> {
     }
   }
 
+  Future<void> _cargarResumenZona(Map<String, Object?> propiedades) async {
+    final lng = _leerDouble(propiedades['lng']);
+    final lat = _leerDouble(propiedades['lat']);
+    if (lng == null || lat == null) {
+      return;
+    }
+    final pedido = ++_pedidoResumenZona;
+    setState(() {
+      _cargandoResumenZona = true;
+      _errorResumenZona = null;
+    });
+    try {
+      final radio = propiedades['agrupado'] == true ? '700' : '350';
+      final uri = Uri.parse('$_apiBase/siniestros/zona/resumen').replace(
+        queryParameters: {
+          'lng': lng.toString(),
+          'lat': lat.toString(),
+          'radio_m': radio,
+        },
+      );
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 12));
+      final cuerpo = jsonDecode(respuesta.body);
+      if (cuerpo is! Map<String, dynamic>) {
+        throw const FormatException('La API no devolvió un objeto JSON.');
+      }
+      if (cuerpo['ok'] != true) {
+        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo resumir la zona.');
+      }
+      if (!mounted || pedido != _pedidoResumenZona) {
+        return;
+      }
+      setState(() => _resumenZona = ResumenZona.fromJson(cuerpo));
+    } catch (error) {
+      if (!mounted || pedido != _pedidoResumenZona) {
+        return;
+      }
+      setState(() => _errorResumenZona = 'No pude cargar resumen de zona. $error');
+    } finally {
+      if (mounted && pedido == _pedidoResumenZona) {
+        setState(() => _cargandoResumenZona = false);
+      }
+    }
+  }
+
   void _programarVista() {
     _reintentoVista?.cancel();
     _reintentoVista = Timer(const Duration(milliseconds: 350), () {
@@ -592,7 +736,21 @@ class _ConexionPageState extends State<ConexionPage> {
           ['get', 'agrupado'],
           true,
         ],
-        circleColor: 0xFFC2410C,
+        circleColorExpression: const [
+          'match',
+          ['get', 'tipo_grupo'],
+          'colision',
+          '#C2410C',
+          'choque',
+          '#B45309',
+          'atropello',
+          '#DC2626',
+          'caida',
+          '#7C3AED',
+          'volcamiento',
+          '#BE123C',
+          '#EA580C',
+        ],
         circleStrokeWidth: 2,
         circleStrokeColor: 0xFFFFFFFF,
         circleRadiusExpression: const [
@@ -779,7 +937,10 @@ class _ConexionPageState extends State<ConexionPage> {
     setState(() {
       _seleccionTitulo = propiedades['titulo']?.toString() ?? 'Siniestro';
       _seleccionDetalle = propiedades['detalle']?.toString() ?? '';
+      _resumenZona = null;
+      _errorResumenZona = null;
     });
+    _cargarResumenZona(propiedades);
   }
 
   void _elegirIndice(Map<String, Object?> propiedades) {
@@ -1059,6 +1220,10 @@ class _ConexionPageState extends State<ConexionPage> {
       _pasoNav = 0;
     });
     await _dibujarRutas();
+    final origen = _origenNav;
+    if (origen != null) {
+      await _volar(origen.lng, origen.lat, 17.2);
+    }
     await _seguirPosicion();
   }
 
@@ -1074,6 +1239,8 @@ class _ConexionPageState extends State<ConexionPage> {
 
   Future<void> _seguirPosicion() async {
     await _posicion?.cancel();
+    _ultimaPosicionCamara = null;
+    _ultimaCamaraNav = null;
     _posicion = geo.Geolocator.getPositionStream(
       locationSettings: const geo.LocationSettings(
         accuracy: geo.LocationAccuracy.high,
@@ -1092,8 +1259,58 @@ class _ConexionPageState extends State<ConexionPage> {
           esAqui: true,
         );
       });
+      _actualizarCamaraNavegacion(pos);
       _avanzarPaso(pos.longitude, pos.latitude);
     });
+  }
+
+  Future<void> _actualizarCamaraNavegacion(geo.Position posicion) async {
+    final mapa = _mapa;
+    if (!_navegando || mapa == null) {
+      return;
+    }
+    final ahora = DateTime.now();
+    if (_ultimaCamaraNav != null &&
+        ahora.difference(_ultimaCamaraNav!).inMilliseconds < 550) {
+      _ultimaPosicionCamara = posicion;
+      return;
+    }
+
+    double? bearing = _rumboASiguientePaso(posicion.longitude, posicion.latitude);
+    final anterior = _ultimaPosicionCamara;
+    if (bearing == null && anterior != null) {
+      bearing = _rumbo(
+        anterior.longitude,
+        anterior.latitude,
+        posicion.longitude,
+        posicion.latitude,
+      );
+    }
+    _ultimaPosicionCamara = posicion;
+    _ultimaCamaraNav = ahora;
+
+    await mapa.flyTo(
+      CameraOptions(
+        center: Point(coordinates: Position(posicion.longitude, posicion.latitude)),
+        zoom: 17.6,
+        pitch: 68,
+        bearing: bearing,
+      ),
+      MapAnimationOptions(duration: 520),
+    );
+  }
+
+  double? _rumboASiguientePaso(double lng, double lat) {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.pasos.isEmpty) {
+      return null;
+    }
+    final indice = _pasoNav.clamp(0, elegida.pasos.length - 1);
+    final paso = elegida.pasos[indice];
+    if (paso.lng == null || paso.lat == null) {
+      return null;
+    }
+    return _rumbo(lng, lat, paso.lng!, paso.lat!);
   }
 
   void _avanzarPaso(double lng, double lat) {
@@ -1244,7 +1461,57 @@ class _ConexionPageState extends State<ConexionPage> {
             bottom: 12,
             child: _barraMarcas(),
           ),
+        if (hayRuta && !_modoIndice)
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 220,
+            child: _panelZonaCompacto(),
+          ),
       ],
+    );
+  }
+
+  Widget _panelZonaCompacto() {
+    final resumenZona = _resumenZona;
+    final theme = Theme.of(context);
+    return Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(14),
+      color: const Color(0xFFF2F7F5),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.info_outline, size: 16, color: colorSigis),
+                SizedBox(width: 6),
+                Text('Panel de zona', style: TextStyle(fontWeight: FontWeight.w700)),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (_cargandoResumenZona)
+              const Text('Consultando información de la zona...')
+            else if (_errorResumenZona != null)
+              Text(_errorResumenZona!, style: theme.textTheme.bodySmall)
+            else if (resumenZona == null)
+              Text(
+                'Toca un punto del mapa para ver frecuencia, tipo, causa y horarios de mayor riesgo.',
+                style: theme.textTheme.bodySmall,
+              )
+            else
+              Text(
+                'Frecuencia ${_miles(resumenZona.frecuencia)} · '
+                '${resumenZona.tipoPredominante} · '
+                'Causa ${resumenZona.causaPrincipal}',
+                style: theme.textTheme.bodySmall,
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1256,6 +1523,7 @@ class _ConexionPageState extends State<ConexionPage> {
       onMapCreated: (mapa) => _mapa = mapa,
       onStyleLoadedListener: (_) {
         _estiloListo = true;
+        _centrarInicioInteligente();
         if (_modoIndice) {
           final geojsonIndice = _indiceGeojson;
           if (geojsonIndice != null) {
@@ -1304,27 +1572,28 @@ class _ConexionPageState extends State<ConexionPage> {
   Widget _barraMarcas() {
     final marcas = _marcas;
     final resumenIndice = _resumenIndice;
+    final resumenZona = _resumenZona;
     final scheme = Theme.of(context).colorScheme;
     final texto = _modoIndice
       ? (_errorIndice ??
         (_indiceTotal == null
-          ? 'Esperando datos de indice.'
+          ? 'Cargando riesgo de tramos...'
           : '${_miles(_indiceTotal!)} tramos en ventana. ${_miles(_indiceDevueltos ?? 0)} tramos consultados en esta vista.'))
       : (_errorMarcas ??
         (marcas == null
-          ? 'Esperando las ubicaciones de siniestros.'
+          ? 'Cargando siniestros cercanos...'
           : marcas.agrupados
-          ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas en esta vista.'
+          ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas visibles en esta área.'
           : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.'));
     final ayuda = _modoIndice
-      ? 'Modo indice conectado a /indice y /indice/resumen.'
+      ? 'Estás viendo riesgo por tramos y horario.'
       : (marcas == null
           ? null
           : marcas.agrupados
-          ? 'Cada círculo naranja agrupa siniestros de esa zona. Acercá el mapa para verlos uno por uno.'
+          ? 'Los círculos naranjos agrupan puntos cercanos. Acercá el mapa para verlos por separado.'
           : marcas.recorte
-          ? 'Hay más siniestros que los dibujados. Acercá un poco más.'
-          : 'El punto rojo tiene fallecidos. El verde oscuro no.');
+          ? 'Hay más puntos en la zona. Acercá un poco más para verlos todos.'
+          : 'Punto rojo: con fallecidos. Punto verde: sin fallecidos.');
     return Material(
       elevation: 3,
       borderRadius: BorderRadius.circular(16),
@@ -1353,6 +1622,20 @@ class _ConexionPageState extends State<ConexionPage> {
               const SizedBox(height: 4),
               Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
             ],
+            if (!_modoIndice) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: const [
+                  _TagTipo(color: Color(0xFFC2410C), texto: 'Colisión'),
+                  _TagTipo(color: Color(0xFFB45309), texto: 'Choque'),
+                  _TagTipo(color: Color(0xFFDC2626), texto: 'Atropello'),
+                  _TagTipo(color: Color(0xFF7C3AED), texto: 'Caída'),
+                  _TagTipo(color: Color(0xFFBE123C), texto: 'Volcamiento'),
+                ],
+              ),
+            ],
             if (_modoIndice && resumenIndice != null) ...[
               const SizedBox(height: 6),
               Wrap(
@@ -1370,7 +1653,76 @@ class _ConexionPageState extends State<ConexionPage> {
               const SizedBox(height: 4),
               Text(_errorResumenIndice!, style: Theme.of(context).textTheme.bodySmall),
             ],
-            if (_seleccionTitulo != null) ...[
+            if (!_modoIndice) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF2F7F5),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFD8E5DF)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.info_outline, size: 16, color: colorSigis),
+                        SizedBox(width: 6),
+                        Text(
+                          'Panel de zona',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    if (_cargandoResumenZona)
+                      const Row(
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(child: Text('Consultando información de la zona...')),
+                        ],
+                      )
+                    else if (_errorResumenZona != null)
+                      Text(
+                        _errorResumenZona!,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    else if (resumenZona == null)
+                      Text(
+                        'Toca un punto o una zona para ver un resumen claro: frecuencia, tipo predominante, causa principal y horarios de mayor riesgo.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    else
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (_seleccionTitulo != null)
+                            Text(
+                              'Zona seleccionada: ${_seleccionTitulo!}',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          const SizedBox(height: 4),
+                          Text('Frecuencia: ${_miles(resumenZona.frecuencia)} siniestros cercanos'),
+                          Text('Tipo predominante: ${resumenZona.tipoPredominante}'),
+                          Text('Causa principal: ${resumenZona.causaPrincipal}'),
+                          Text(
+                            resumenZona.horariosMayorRiesgo.isEmpty
+                                ? 'Horarios de mayor riesgo: sin datos disponibles.'
+                                : 'Horarios de mayor riesgo: ${resumenZona.horariosMayorRiesgo.join(', ')}',
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ] else if (_seleccionTitulo != null) ...[
               const SizedBox(height: 8),
               Text(_seleccionTitulo!, style: Theme.of(context).textTheme.titleSmall),
               if (_seleccionDetalle != null && _seleccionDetalle!.isNotEmpty)
@@ -1441,6 +1793,28 @@ class _ConexionPageState extends State<ConexionPage> {
       ),
     );
   }
+}
+
+double _rumbo(double lng1, double lat1, double lng2, double lat2) {
+  final phi1 = lat1 * math.pi / 180;
+  final phi2 = lat2 * math.pi / 180;
+  final dlng = (lng2 - lng1) * math.pi / 180;
+  final y = math.sin(dlng) * math.cos(phi2);
+  final x =
+      math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlng);
+  var grados = math.atan2(y, x) * 180 / math.pi;
+  grados = (grados + 360) % 360;
+  return grados;
+}
+
+double? _leerDouble(Object? valor) {
+  if (valor is num) {
+    return valor.toDouble();
+  }
+  if (valor is String) {
+    return double.tryParse(valor);
+  }
+  return null;
 }
 
 String _miles(int valor) {
@@ -1553,6 +1927,37 @@ class _Dato extends StatelessWidget {
     return Chip(
       label: Text('$etiqueta: $valor'),
       visualDensity: VisualDensity.compact,
+    );
+  }
+}
+
+class _TagTipo extends StatelessWidget {
+  const _TagTipo({required this.color, required this.texto});
+
+  final Color color;
+  final String texto;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withOpacity(0.35)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 6),
+          Text(texto, style: const TextStyle(fontSize: 12)),
+        ],
+      ),
     );
   }
 }
