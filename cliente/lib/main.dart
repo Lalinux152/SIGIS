@@ -740,16 +740,16 @@ class _ConexionPageState extends State<ConexionPage> {
           'match',
           ['get', 'tipo_grupo'],
           'colision',
-          '#C2410C',
+          '#2563EB',
           'choque',
-          '#B45309',
+          '#F59E0B',
           'atropello',
           '#DC2626',
           'caida',
           '#7C3AED',
           'volcamiento',
-          '#BE123C',
-          '#EA580C',
+          '#0D9488',
+          '#6B7280',
         ],
         circleStrokeWidth: 2,
         circleStrokeColor: 0xFFFFFFFF,
@@ -777,18 +777,44 @@ class _ConexionPageState extends State<ConexionPage> {
           ['get', 'agrupado'],
           false,
         ],
-        circleRadius: 6,
-        circleStrokeWidth: 1.5,
-        circleStrokeColor: 0xFFFFFFFF,
-        circleColorExpression: const [
+        circleRadiusExpression: const [
           'case',
-          [
-            '>',
-            ['to-number', ['get', 'fallecidos']],
-            0,
-          ],
-          '#B91C1C',
-          '#0F3D3E',
+          ['>', ['to-number', ['get', 'fallecidos']], 0],
+          8.2,
+          6.0,
+        ],
+        circleOpacityExpression: const [
+          'case',
+          ['>', ['to-number', ['get', 'fallecidos']], 0],
+          1.0,
+          0.82,
+        ],
+        circleStrokeWidthExpression: const [
+          'case',
+          ['>', ['to-number', ['get', 'fallecidos']], 0],
+          2.8,
+          1.1,
+        ],
+        circleStrokeColorExpression: const [
+          'case',
+          ['>', ['to-number', ['get', 'fallecidos']], 0],
+          '#7F1D1D',
+          '#FFFFFF',
+        ],
+        circleColorExpression: const [
+          'match',
+          ['get', 'tipo_grupo'],
+          'colision',
+          '#2563EB',
+          'choque',
+          '#F59E0B',
+          'atropello',
+          '#DC2626',
+          'caida',
+          '#7C3AED',
+          'volcamiento',
+          '#0D9488',
+          '#6B7280',
         ],
       ),
     );
@@ -1094,6 +1120,24 @@ class _ConexionPageState extends State<ConexionPage> {
     await _volar(lugar.lng, lugar.lat, 15);
   }
 
+  Future<void> _cambiarZoom(double delta) async {
+    final mapa = _mapa;
+    if (mapa == null) {
+      return;
+    }
+    final camara = await mapa.getCameraState();
+    final nuevo = (camara.zoom + delta).clamp(2.0, 20.0);
+    await mapa.flyTo(
+      CameraOptions(
+        center: camara.center,
+        zoom: nuevo,
+        bearing: camara.bearing,
+        pitch: camara.pitch,
+      ),
+      MapAnimationOptions(duration: 320),
+    );
+  }
+
   Future<void> _pedirOpciones() async {
     final destino = _destinoNav;
     if (destino == null) {
@@ -1229,6 +1273,8 @@ class _ConexionPageState extends State<ConexionPage> {
 
   Future<void> _salirNavegacion() async {
     await _posicion?.cancel();
+    _ultimaPosicionCamara = null;
+    _ultimaCamaraNav = null;
     if (!mounted) {
       return;
     }
@@ -1352,7 +1398,13 @@ class _ConexionPageState extends State<ConexionPage> {
     return '$horas:$minutos';
   }
 
-  Future<void> _volar(double lng, double lat, double zoom) async {
+  Future<void> _volar(
+    double lng,
+    double lat,
+    double zoom, {
+    double bearing = 0,
+    double pitch = 0,
+  }) async {
     final mapa = _mapa;
     if (mapa == null) {
       return;
@@ -1361,6 +1413,8 @@ class _ConexionPageState extends State<ConexionPage> {
       CameraOptions(
         center: Point(coordinates: Position(lng, lat)),
         zoom: zoom,
+        bearing: bearing,
+        pitch: pitch,
       ),
       MapAnimationOptions(duration: 1400),
     );
@@ -1429,12 +1483,32 @@ class _ConexionPageState extends State<ConexionPage> {
         Positioned(
           right: 16,
           bottom: hayRuta ? 300 : 210,
-          child: FloatingActionButton.small(
-            heroTag: 'ubicacion',
-            backgroundColor: Colors.white,
-            foregroundColor: colorSigis,
-            onPressed: _centrarEnMi,
-            child: const Icon(Icons.my_location),
+          child: Column(
+            children: [
+              FloatingActionButton.small(
+                heroTag: 'zoom-mas',
+                backgroundColor: Colors.white,
+                foregroundColor: colorSigis,
+                onPressed: () => _cambiarZoom(0.9),
+                child: const Icon(Icons.add),
+              ),
+              const SizedBox(height: 8),
+              FloatingActionButton.small(
+                heroTag: 'zoom-menos',
+                backgroundColor: Colors.white,
+                foregroundColor: colorSigis,
+                onPressed: () => _cambiarZoom(-0.9),
+                child: const Icon(Icons.remove),
+              ),
+              const SizedBox(height: 8),
+              FloatingActionButton.small(
+                heroTag: 'ubicacion',
+                backgroundColor: Colors.white,
+                foregroundColor: colorSigis,
+                onPressed: _centrarEnMi,
+                child: const Icon(Icons.my_location),
+              ),
+            ],
           ),
         ),
         if (hayRuta)
@@ -1593,7 +1667,7 @@ class _ConexionPageState extends State<ConexionPage> {
           ? 'Los círculos naranjos agrupan puntos cercanos. Acercá el mapa para verlos por separado.'
           : marcas.recorte
           ? 'Hay más puntos en la zona. Acercá un poco más para verlos todos.'
-          : 'Punto rojo: con fallecidos. Punto verde: sin fallecidos.');
+          : 'Color del punto: tipo de siniestro. Grande con borde burdeo = hubo fallecidos. Pequeño con borde blanco = solo lesionados.');
     return Material(
       elevation: 3,
       borderRadius: BorderRadius.circular(16),
@@ -1628,11 +1702,30 @@ class _ConexionPageState extends State<ConexionPage> {
                 spacing: 8,
                 runSpacing: 6,
                 children: const [
-                  _TagTipo(color: Color(0xFFC2410C), texto: 'Colisión'),
-                  _TagTipo(color: Color(0xFFB45309), texto: 'Choque'),
+                  _TagTipo(color: Color(0xFF2563EB), texto: 'Colisión'),
+                  _TagTipo(color: Color(0xFFF59E0B), texto: 'Choque'),
                   _TagTipo(color: Color(0xFFDC2626), texto: 'Atropello'),
                   _TagTipo(color: Color(0xFF7C3AED), texto: 'Caída'),
-                  _TagTipo(color: Color(0xFFBE123C), texto: 'Volcamiento'),
+                  _TagTipo(color: Color(0xFF0D9488), texto: 'Volcamiento'),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: const [
+                  _TagEstado(
+                    colorRelleno: Color(0xFF6B7280),
+                    colorBorde: Color(0xFF7F1D1D),
+                    grueso: 2.6,
+                    texto: 'Con fallecidos',
+                  ),
+                  _TagEstado(
+                    colorRelleno: Color(0xFF6B7280),
+                    colorBorde: Colors.white,
+                    grueso: 1.2,
+                    texto: 'Solo lesionados',
+                  ),
                 ],
               ),
             ],
@@ -1953,6 +2046,48 @@ class _TagTipo extends StatelessWidget {
             width: 8,
             height: 8,
             decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 6),
+          Text(texto, style: const TextStyle(fontSize: 12)),
+        ],
+      ),
+    );
+  }
+}
+
+class _TagEstado extends StatelessWidget {
+  const _TagEstado({
+    required this.colorRelleno,
+    required this.colorBorde,
+    required this.grueso,
+    required this.texto,
+  });
+
+  final Color colorRelleno;
+  final Color colorBorde;
+  final double grueso;
+  final String texto;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF3F4F6),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: const Color(0xFFD1D5DB)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
+              color: colorRelleno,
+              shape: BoxShape.circle,
+              border: Border.all(color: colorBorde, width: grueso),
+            ),
           ),
           const SizedBox(width: 6),
           Text(texto, style: const TextStyle(fontSize: 12)),
