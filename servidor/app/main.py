@@ -143,24 +143,6 @@ def _acotar(valor: float, minimo: float, maximo: float) -> float:
     return min(max(valor, minimo), maximo)
 
 
-def _etiqueta(cantidad: int) -> str:
-    if cantidad >= 1_000_000:
-        return f"{cantidad / 1_000_000:.1f} M"
-    if cantidad >= 1000:
-        return f"{round(cantidad / 1000)} mil"
-    return str(cantidad)
-
-
-def _celda(zoom: float, en_vista: int) -> float | None:
-    """Tamaño de grilla en grados. None pide un punto por siniestro."""
-    # En ciudad, mostrar puntos individuales con más facilidad para evitar
-    # agrupaciones demasiado densas.
-    if zoom >= 12.5 and en_vista <= 15000:
-        return None
-    ancho = 360.0 / (2 ** min(max(zoom, 0.0), 22.0))
-    return max(ancho / 12.0, 0.002)
-
-
 def _envelopes(oeste: float, sur: float, este: float, norte: float) -> list[tuple[float, float, float, float]]:
     if oeste <= este:
         return [(oeste, sur, este, norte)]
@@ -207,29 +189,98 @@ def _direccion(fila: dict) -> str:
     return comuna or _texto(fila.get("region")) or "sin dirección"
 
 
-def _tipo_grupo(tipo: str | None) -> str:
-    txt = (tipo or "").strip().lower()
-    if not txt:
-        return "otro"
-    if "atrop" in txt:
-        return "atropello"
-    if "colision" in txt or "colisión" in txt:
-        return "colision"
-    if "choque" in txt:
-        return "choque"
-    if "caida" in txt or "caída" in txt:
-        return "caida"
-    if "volcam" in txt:
-        return "volcamiento"
-    return "otro"
+def _nivel_cuadra(fallecidos: int, cantidad: int) -> tuple[str, str]:
+    if fallecidos > 0:
+        return "alto", "Alto"
+    if cantidad > 0:
+        return "medio", "Medio"
+    return "bajo", ""
 
 
-def _feature(lng: float, lat: float, propiedades: dict) -> dict:
-    return {
-        "type": "Feature",
-        "geometry": {"type": "Point", "coordinates": [lng, lat]},
-        "properties": propiedades,
-    }
+def _features_cuadras(cur, oeste: float, sur: float, este: float, norte: float) -> list[dict]:
+    """Pinta cada cuadra. Donde no hay calles, la cara se estira hasta la calle siguiente."""
+    cur.execute("SELECT to_regclass('public.cuadras_rm') AS tabla")
+    if cur.fetchone()["tabla"] is None:
+        raise LookupError(
+            "Todavía no están listas las cuadras. Se están armando a partir de las calles."
+        )
+    cur.execute(
+        """
+        WITH vista AS (
+          SELECT ST_MakeEnvelope(%s, %s, %s, %s, 4326) AS geom
+        ),
+        caras AS (
+          SELECT
+            c.id,
+            c.area_m2,
+            c.geom AS geom_full,
+            CASE
+              WHEN c.area_m2 > ST_Area(v.geom::geography) * 1.15
+                THEN ST_CollectionExtract(ST_Intersection(c.geom, v.geom), 3)
+              ELSE c.geom
+            END AS geom
+          FROM cuadras_rm c
+          JOIN vista v ON c.geom && v.geom
+        ),
+        limpias AS (
+          SELECT id, area_m2, geom_full, (ST_Dump(geom)).geom AS geom
+          FROM caras
+          WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+        )
+        SELECT
+          l.id,
+          l.area_m2,
+          COALESCE(COUNT(s.fid), 0)::int AS cantidad,
+          COALESCE(SUM(COALESCE(s.fallecidos, 0)), 0)::int AS fallecidos,
+          ST_X(ST_PointOnSurface(l.geom))::float8 AS lng,
+          ST_Y(ST_PointOnSurface(l.geom))::float8 AS lat,
+          ST_AsGeoJSON(ST_SimplifyPreserveTopology(l.geom, 0.00002), 5)::text AS geom_json
+        FROM limpias l
+        LEFT JOIN siniestros s
+          ON s.geom && ST_Expand(l.geom_full, 0.00028)
+         AND ST_DWithin(l.geom_full::geography, s.geom::geography, 22)
+        WHERE GeometryType(l.geom) IN ('POLYGON', 'MULTIPOLYGON')
+          AND ST_Area(l.geom::geography) > 80
+        GROUP BY l.id, l.area_m2, l.geom_full, l.geom
+        """,
+        (oeste, sur, este, norte),
+    )
+    features: list[dict] = []
+    for fila in cur.fetchall():
+        if not fila["geom_json"] or fila["lng"] is None or fila["lat"] is None:
+            continue
+        cantidad = int(fila["cantidad"])
+        fallecidos = int(fila["fallecidos"])
+        nivel, rotulo = _nivel_cuadra(fallecidos, cantidad)
+        area = float(fila["area_m2"] or 0)
+        radio = max(120, min(1500, int(area ** 0.5)))
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": json.loads(fila["geom_json"]),
+                "properties": {
+                    "agrupado": True,
+                    "cantidad": cantidad,
+                    "fallecidos": fallecidos,
+                    "nivel_zona": nivel,
+                    "etiqueta_zona": rotulo,
+                    "rotular": False,
+                    "lng": fila["lng"],
+                    "lat": fila["lat"],
+                    "radio": radio,
+                    "titulo": (
+                        f"Cuadra · {cantidad} siniestros"
+                        if cantidad
+                        else "Cuadra sin siniestros"
+                    ),
+                    "detalle": (
+                        f"Fallecidos {fallecidos}. "
+                        "La cuadra llega hasta las calles que la rodean."
+                    ),
+                },
+            }
+        )
+    return features
 
 
 def _filtro_comuna(comuna: str | None) -> str | None:
@@ -260,11 +311,7 @@ def siniestros(
     norte: float = 85,
     zoom: float = 1,
 ) -> dict:
-    """Devuelve las ubicaciones de siniestros dentro de la vista del mapa.
-
-    Con el mapa alejado agrupa los puntos en una grilla para no mandar
-    cientos de miles de coordenadas. Al acercar, devuelve cada siniestro.
-    """
+    """Pinta las cuadras de la vista. Las calles y el agua quedan sin cubrir."""
     oeste = _acotar(oeste, -180, 180)
     este = _acotar(este, -180, 180)
     sur = _acotar(sur, -85, 85)
@@ -281,7 +328,7 @@ def siniestros(
 
     try:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SET statement_timeout = '20s'")
+            cur.execute("SET statement_timeout = '40s'")
             try:
                 cur.execute("SELECT COUNT(*)::int AS total FROM siniestros")
             except psycopg.errors.UndefinedTable:
@@ -305,150 +352,22 @@ def siniestros(
                 )
                 en_vista += cur.fetchone()["n"]
 
-            celda = _celda(zoom, en_vista)
             features: list[dict] = []
-            if celda is None:
+            try:
                 for caja in cajas:
-                    cur.execute(
-                        """
-                        SELECT fid,
-                               fecha::text AS fecha,
-                               COALESCE(comuna, '') AS comuna,
-                               COALESCE(region, '') AS region,
-                               COALESCE(tipo_siniestro, 'Siniestro') AS tipo,
-                               COALESCE(fallecidos, 0)::int AS fallecidos,
-                               COALESCE(total_lesionados, 0)::int AS lesionados,
-                               COALESCE(direccion, '') AS direccion,
-                               COALESCE(calle_uno, '') AS calle_uno,
-                               COALESCE(calle_dos, '') AS calle_dos,
-                               numero,
-                               COALESCE(ubicacion, '') AS ubicacion,
-                               longitud::float8 AS lng,
-                               latitud::float8 AS lat
-                        FROM siniestros
-                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                        LIMIT 5000
-                        """,
-                        caja,
-                    )
-                    for fila in cur.fetchall():
-                        direccion = _direccion(fila)
-                        features.append(
-                            _feature(
-                                fila["lng"],
-                                fila["lat"],
-                                {
-                                    "agrupado": False,
-                                    "cantidad": 1,
-                                    "fallecidos": fila["fallecidos"],
-                                    "etiqueta": "",
-                                    "tipo_predominante": fila["tipo"],
-                                    "tipo_grupo": _tipo_grupo(fila["tipo"]),
-                                    "lng": fila["lng"],
-                                    "lat": fila["lat"],
-                                    "direccion": direccion,
-                                    "titulo": fila["tipo"],
-                                    "detalle": (
-                                        f"{fila['fecha']} · {direccion} · "
-                                        f"fallecidos {fila['fallecidos']} · "
-                                        f"lesionados {fila['lesionados']}"
-                                    ),
-                                },
-                            )
-                        )
-            else:
-                vistos: dict[tuple[float, float], dict] = {}
-                for caja in cajas:
-                    cur.execute(
-                        """
-                                                WITH base AS (
-                                                    SELECT
-                                                        ST_X(ST_SnapToGrid(geom, %s, %s))::float8 AS gx,
-                                                        ST_Y(ST_SnapToGrid(geom, %s, %s))::float8 AS gy,
-                                                        COALESCE(NULLIF(tipo_siniestro, ''), 'Sin tipo') AS tipo,
-                                                        COALESCE(fallecidos, 0)::int AS fallecidos,
-                                                        longitud,
-                                                        latitud
-                                                    FROM siniestros
-                                                    WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                                                ),
-                                                agg AS (
-                                                    SELECT
-                                                        gx,
-                                                        gy,
-                                                        COUNT(*)::int AS cantidad,
-                                                        COALESCE(SUM(fallecidos), 0)::int AS fallecidos,
-                                                        AVG(longitud)::float8 AS lng,
-                                                        AVG(latitud)::float8 AS lat
-                                                    FROM base
-                                                    GROUP BY gx, gy
-                                                ),
-                                                tipo_top AS (
-                                                    SELECT DISTINCT ON (gx, gy)
-                                                        gx,
-                                                        gy,
-                                                        tipo AS tipo_predominante,
-                                                        COUNT(*)::int AS n_tipo
-                                                    FROM base
-                                                    GROUP BY gx, gy, tipo
-                                                    ORDER BY gx, gy, COUNT(*) DESC, tipo
-                                                )
-                                                SELECT
-                                                    a.cantidad,
-                                                    a.fallecidos,
-                                                    a.lng,
-                                                    a.lat,
-                                                    t.tipo_predominante,
-                                                    t.n_tipo
-                                                FROM agg a
-                                                JOIN tipo_top t USING (gx, gy)
-                        """,
-                                                (celda, celda, celda, celda, *caja),
-                    )
-                    for fila in cur.fetchall():
-                        if fila["lng"] is None or fila["lat"] is None:
-                            continue
-                        clave = (round(fila["lng"], 5), round(fila["lat"], 5))
-                        previo = vistos.get(clave)
-                        if previo is None:
-                            vistos[clave] = fila
-                        else:
-                            previo["cantidad"] += fila["cantidad"]
-                            previo["fallecidos"] += fila["fallecidos"]
-                for fila in vistos.values():
-                    cantidad = fila["cantidad"]
-                    features.append(
-                        _feature(
-                            fila["lng"],
-                            fila["lat"],
-                            {
-                                "agrupado": True,
-                                "cantidad": cantidad,
-                                "fallecidos": fila["fallecidos"],
-                                "etiqueta": _etiqueta(cantidad),
-                                    "tipo_predominante": fila["tipo_predominante"],
-                                    "tipo_grupo": _tipo_grupo(fila["tipo_predominante"]),
-                                "lng": fila["lng"],
-                                "lat": fila["lat"],
-                                "direccion": "",
-                                "titulo": f"{cantidad} siniestros",
-                                "detalle": (
-                                        f"Zona agrupada. Tipo predominante: {fila['tipo_predominante']} "
-                                        f"({fila['n_tipo']}). Acercá el mapa para ver cada siniestro."
-                                ),
-                            },
-                        )
-                    )
+                    features.extend(_features_cuadras(cur, *caja))
+            except LookupError as exc:
+                return _paso("cuadras", str(exc))
 
             return {
                 "ok": True,
                 "paso": "listo",
-                "detalle": "Ubicaciones de la tabla siniestros.",
+                "detalle": "Cuadras pintadas entre las calles. El agua queda libre.",
                 "total": total,
                 "en_vista": en_vista,
                 "devueltos": len(features),
-                "agrupados": celda is not None,
-                "recorte": celda is None and len(features) < en_vista,
+                "agrupados": True,
+                "recorte": False,
                 "geojson": {"type": "FeatureCollection", "features": features},
             }
     finally:
