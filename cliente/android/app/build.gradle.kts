@@ -6,7 +6,9 @@ plugins {
 
 android {
     namespace = "com.sigis.sigis"
-    compileSdk = flutter.compileSdkVersion
+    // flutter_local_notifications y androidx.core 1.19 exigen API 37.
+    // Flutter 3.47 sigue publicando compileSdk 36; targetSdk no cambia.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

@@ -407,6 +407,37 @@ def _respuesta(
     }
 
 
+def envolver_opcion(plan: dict) -> dict:
+    """Deja el viaje RED en el mismo formato que las opciones de a pie y auto."""
+    coordenadas = plan.get("coordenadas") or []
+    if len(coordenadas) < 2:
+        return {"ok": False, "paso": "red", "detalle": "El recorrido RED no tiene trazo."}
+    nota = plan.get("nota") or plan.get("detalle") or NOTA
+    return {
+        "ok": True,
+        "paso": "listo",
+        "detalle": nota,
+        "perfil": "red",
+        "version": plan.get("version"),
+        "opciones": [
+            {
+                "rol": "red",
+                "etiqueta": "RED",
+                "subtitulo": "Bus y metro",
+                "detalle": nota,
+                "duracion_segundos": plan.get("duracion_segundos") or 0,
+                "distancia_metros": plan.get("distancia_metros") or 0,
+                "riesgo": 0,
+                "indice_0_100": 0,
+                "zonas_altas": 0,
+                "zonas_medias": 0,
+                "pasos": plan.get("pasos") or [],
+                "tramos": [{"nivel": "red", "coordinates": coordenadas}],
+            }
+        ],
+    }
+
+
 def _paso_json(texto: str, metros_tramo: float, segundos: float) -> dict:
     return {
         "instruccion": texto,

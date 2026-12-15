@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' hide Size;
@@ -14,6 +15,35 @@ import 'package:sigis/velocidad.dart';
 
 const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
+
+/// Dos encuadres son el mismo si el mapa no se corrió más que unos metros.
+bool mismaVistaMapa({
+  required double oeste,
+  required double sur,
+  required double este,
+  required double norte,
+  required double zoom,
+  double? oestePrevio,
+  double? surPrevio,
+  double? estePrevio,
+  double? nortePrevio,
+  double? zoomPrevio,
+}) {
+  if (oestePrevio == null ||
+      surPrevio == null ||
+      estePrevio == null ||
+      nortePrevio == null ||
+      zoomPrevio == null) {
+    return false;
+  }
+  // ~13 m. Una cuadra de la ciudad queda por encima de este umbral.
+  const tol = 0.00012;
+  return (oeste - oestePrevio).abs() < tol &&
+      (sur - surPrevio).abs() < tol &&
+      (este - estePrevio).abs() < tol &&
+      (norte - nortePrevio).abs() < tol &&
+      (zoom - zoomPrevio).abs() < 0.05;
+}
 
 bool tokenMapboxValido(String token) {
   if (token.isEmpty) {
@@ -38,6 +68,8 @@ String resolverApiBase() {
   return 'http://127.0.0.1:8000';
 }
 
+const _apiPorCable = 'http://127.0.0.1:8000';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   if (tokenMapboxValido(accessToken)) {
@@ -47,11 +79,7 @@ void main() {
 }
 
 class Punto {
-  const Punto({
-    required this.nombre,
-    required this.lng,
-    required this.lat,
-  });
+  const Punto({required this.nombre, required this.lng, required this.lat});
 
   final String nombre;
   final double lng;
@@ -110,6 +138,7 @@ class Marcas {
     required this.agrupados,
     required this.recorte,
     required this.geojson,
+    this.aviso,
   });
 
   final int total;
@@ -118,11 +147,14 @@ class Marcas {
   final bool agrupados;
   final bool recorte;
   final String geojson;
+  final String? aviso;
 
   factory Marcas.fromJson(Map<String, dynamic> json) {
     final geojson = json['geojson'];
     if (geojson is! Map<String, dynamic>) {
-      throw const FormatException('La API no devolvió el GeoJSON de siniestros.');
+      throw const FormatException(
+        'La API no devolvió el GeoJSON de siniestros.',
+      );
     }
     return Marcas(
       total: (json['total'] as num?)?.toInt() ?? 0,
@@ -131,6 +163,7 @@ class Marcas {
       agrupados: json['agrupados'] == true,
       recorte: json['recorte'] == true,
       geojson: jsonEncode(geojson),
+      aviso: json['aviso'] as String?,
     );
   }
 }
@@ -153,7 +186,9 @@ class ResumenIndice {
   factory ResumenIndice.fromJson(Map<String, dynamic> json) {
     final base = json['base'];
     if (base is! Map<String, dynamic>) {
-      throw const FormatException('La API no devolvió base de resumen del indice.');
+      throw const FormatException(
+        'La API no devolvió base de resumen del indice.',
+      );
     }
 
     double leerDouble(dynamic valor) {
@@ -238,9 +273,11 @@ class SigisApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF0F3D3E),
+          seedColor: const Color(0xFF0E6B57),
+          primary: const Color(0xFF0E6B57),
           brightness: Brightness.light,
         ),
+        scaffoldBackgroundColor: const Color(0xFFF4F7F4),
         useMaterial3: true,
       ),
       home: ConexionPage(autocomprobar: autocomprobar),
@@ -257,13 +294,15 @@ class ConexionPage extends StatefulWidget {
   State<ConexionPage> createState() => _ConexionPageState();
 }
 
-class _ConexionPageState extends State<ConexionPage> {
+class _ConexionPageState extends State<ConexionPage>
+    with WidgetsBindingObserver {
   static final CameraViewportState _vistaMundo = CameraViewportState(
     center: Point(coordinates: Position(-70.65, -33.45)),
-    zoom: 13.0,
+    zoom: 15.5,
   );
 
-  late final String _apiBase = resolverApiBase();
+  String _apiBase = resolverApiBase();
+  Future<void>? _eleccionRed;
 
   Salud? _salud;
   String? _errorRed;
@@ -295,14 +334,37 @@ class _ConexionPageState extends State<ConexionPage> {
   Future<void>? _montaje;
   int _pedidoMarcas = 0;
   int _pedidoIndice = 0;
-  String? _vistaConsultada;
+  int _vistaEpoch = 0;
+  int _epochPintado = -1;
+  double? _oesteVisto;
+  double? _surVisto;
+  double? _esteVisto;
+  double? _norteVisto;
+  double? _zoomVisto;
+  double? _camLng;
+  double? _camLat;
+  double? _camZoom;
+  double? _camBearing;
+  double? _camPitch;
   Timer? _reintentoVista;
   final TextEditingController _destinoCtrl = TextEditingController();
+  final TextEditingController _origenCtrl = TextEditingController();
+  final GlobalKey _barraSuperiorKey = GlobalKey();
+  final GlobalKey _mapaKey = GlobalKey();
+  final GlobalKey _panelInferiorKey = GlobalKey();
+  double _margenBrujula = -1;
+  double _abajoControles = 96;
+  bool _panelZonaCerrado = false;
   Timer? _busquedaTimer;
   StreamSubscription<geo.Position>? _posicion;
   List<Lugar> _sugerencias = const [];
   List<OpcionRuta> _opciones = const [];
   Lugar? _origenNav;
+  Lugar? _origenManual;
+  String _etiquetaGps = '';
+  bool _silencioCampo = false;
+  bool _buscandoOrigen = false;
+  geo.Position? _posicionViva;
   Lugar? _destinoNav;
   String _perfilNav = 'auto';
   int _seleccionRuta = 0;
@@ -314,11 +376,10 @@ class _ConexionPageState extends State<ConexionPage> {
   bool _ubicacionInicialIntentada = false;
   geo.Position? _ultimaPosicionCamara;
   DateTime? _ultimaCamaraNav;
-  bool _vigilar = true;
+  final bool _vigilar = true;
+  bool _panelInferiorAbierto = true;
   bool _excesoVelocidad = false;
   bool _avisosSistema = false;
-  String _textoVelocidad = 'Midiendo…';
-  String _detalleVelocidad = 'El primer cálculo llega al minuto de GPS.';
   MuestraGps? _muestraPrevia;
   StreamSubscription<geo.Position>? _vigilanciaSub;
   int _pedidoVelocidad = 0;
@@ -326,10 +387,45 @@ class _ConexionPageState extends State<ConexionPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ocultarBotonesNavegacion();
     if (widget.autocomprobar) {
       _comprobar();
       _cargarResumenIndice();
       _iniciarVigilancia();
+    }
+  }
+
+  Future<void> _elegirApi() {
+    return _eleccionRed ??= _elegirApiAhora();
+  }
+
+  Future<bool> _apiResponde(String base) async {
+    try {
+      final respuesta = await http
+          .get(Uri.parse('$base/salud'))
+          .timeout(const Duration(seconds: 2));
+      return respuesta.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Si el celular está en datos y no llega a la IP de la laptop, usa el
+  /// túnel USB (adb reverse) en 127.0.0.1.
+  Future<void> _elegirApiAhora() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    if (await _apiResponde(_apiBase)) {
+      return;
+    }
+    if (_apiBase == _apiPorCable || !await _apiResponde(_apiPorCable)) {
+      return;
+    }
+    _apiBase = _apiPorCable;
+    if (mounted) {
+      setState(() {});
     }
   }
 
@@ -350,7 +446,8 @@ class _ConexionPageState extends State<ConexionPage> {
         if (permiso == geo.LocationPermission.denied) {
           permiso = await geo.Geolocator.requestPermission();
         }
-        final permitido = permiso == geo.LocationPermission.whileInUse ||
+        final permitido =
+            permiso == geo.LocationPermission.whileInUse ||
             permiso == geo.LocationPermission.always;
         if (permitido) {
           posicion = await geo.Geolocator.getCurrentPosition(
@@ -367,37 +464,52 @@ class _ConexionPageState extends State<ConexionPage> {
       posicion = null;
     }
 
-    posicion ??= await geo.Geolocator.getLastKnownPosition();
+    try {
+      posicion ??= await geo.Geolocator.getLastKnownPosition().timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => null,
+      );
+    } catch (_) {
+      posicion = null;
+    }
     if (posicion != null) {
       final marca = posicion.timestamp;
-      if (marca != null && DateTime.now().difference(marca) > const Duration(hours: 24)) {
+      if (marca != null &&
+          DateTime.now().difference(marca) > const Duration(hours: 24)) {
         posicion = null;
       }
     }
 
     if (posicion != null) {
-      _origenNav = Lugar(
-        nombre: nombre,
-        detalle: detalle,
-        lng: posicion.longitude,
-        lat: posicion.latitude,
-        esAqui: true,
+      await _aplicarGps(
+        Lugar(
+          nombre: nombre,
+          detalle: detalle,
+          lng: posicion.longitude,
+          lat: posicion.latitude,
+          esAqui: true,
+        ),
+        reconocer: true,
       );
-      await _volar(posicion.longitude, posicion.latitude, 13.0);
+      await _volar(posicion.longitude, posicion.latitude, 15.5);
       _cargarSiniestros();
       return;
     }
 
+    await _volar(-70.65, -33.45, 15.5);
     _cargarSiniestros();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _mostrarBotonesNavegacion();
     _reintentoVista?.cancel();
     _busquedaTimer?.cancel();
     _posicion?.cancel();
     _vigilanciaSub?.cancel();
     _destinoCtrl.dispose();
+    _origenCtrl.dispose();
     super.dispose();
   }
 
@@ -415,8 +527,7 @@ class _ConexionPageState extends State<ConexionPage> {
         intervalDuration: const Duration(seconds: 60),
         foregroundNotificationConfig: const geo.ForegroundNotificationConfig(
           notificationTitle: 'SIGIS vigila la velocidad',
-          notificationText:
-              'Calcula una vez por minuto si superás el límite en la Región Metropolitana.',
+          notificationText: 'Calcula una vez por minuto si superás el límite en la Región Metropolitana.',
           notificationChannelName: 'Vigilancia de velocidad',
           enableWakeLock: true,
           setOngoing: true,
@@ -429,15 +540,30 @@ class _ConexionPageState extends State<ConexionPage> {
     );
   }
 
-  void _ponerVelocidad(String texto, String detalle, {bool exceso = false}) {
-    if (!mounted) {
-      return;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _ocultarBotonesNavegacion();
+      case AppLifecycleState.inactive:
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _mostrarBotonesNavegacion();
     }
-    setState(() {
-      _textoVelocidad = texto;
-      _detalleVelocidad = detalle;
-      _excesoVelocidad = exceso;
-    });
+  }
+
+  void _ocultarBotonesNavegacion() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  }
+
+  void _mostrarBotonesNavegacion() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
+  void _registrarExceso(bool exceso) {
+    _excesoVelocidad = exceso;
   }
 
   Future<void> _cerrarAlertaVelocidad() async {
@@ -454,63 +580,40 @@ class _ConexionPageState extends State<ConexionPage> {
       return;
     }
     try {
+      final concedido = await pedirPermisoAviso();
+      if (mounted) {
+        setState(() => _avisosSistema = concedido);
+      }
       final servicio = await geo.Geolocator.isLocationServiceEnabled();
       if (!servicio) {
-        _ponerVelocidad('Ubicación apagada', 'Activá el GPS para calcular la velocidad.');
+        _registrarExceso(false);
         return;
       }
       var permiso = await geo.Geolocator.checkPermission();
       if (permiso == geo.LocationPermission.denied) {
         permiso = await geo.Geolocator.requestPermission();
       }
-      final permitido = permiso == geo.LocationPermission.whileInUse ||
+      final permitido =
+          permiso == geo.LocationPermission.whileInUse ||
           permiso == geo.LocationPermission.always;
       if (!permitido) {
-        _ponerVelocidad('Sin permiso de ubicación', 'La alerta necesita el GPS.');
+        _registrarExceso(false);
         return;
       }
       _muestraPrevia = null;
-      _ponerVelocidad('Midiendo…', 'El primer cálculo llega al minuto de GPS.');
-      _vigilanciaSub = geo.Geolocator.getPositionStream(
-        locationSettings: _ajustesVigilancia(),
-      ).listen(
-        _alGpsVigilancia,
-        onError: (Object error) {
-          _ponerVelocidad('GPS', 'No pude leer la ubicación. $error');
-        },
-      );
-    } catch (error) {
-      _ponerVelocidad('GPS', 'No pude vigilar la velocidad. $error');
+      _registrarExceso(false);
+      _vigilanciaSub =
+          geo.Geolocator.getPositionStream(
+            locationSettings: _ajustesVigilancia(),
+          ).listen(
+            _alGpsVigilancia,
+            onError: (Object _) {
+              _registrarExceso(false);
+            },
+          );
+    } catch (_) {
+      _registrarExceso(false);
     }
-  }
-
-  Future<void> _cambiarVigilancia(bool activa) async {
-    setState(() => _vigilar = activa);
-    if (!activa) {
-      await _vigilanciaSub?.cancel();
-      _vigilanciaSub = null;
-      _muestraPrevia = null;
-      await _cerrarAlertaVelocidad();
-      _ponerVelocidad(
-        'Alerta apagada',
-        'Activala para medir la velocidad una vez por minuto.',
-      );
-      return;
-    }
-    await pedirPermisoAviso().then((concedido) {
-      if (mounted) {
-        setState(() => _avisosSistema = concedido);
-      }
-    });
-    await _iniciarVigilancia();
-  }
-
-  Future<void> _permitirAvisos() async {
-    final concedido = await pedirPermisoAviso();
-    if (!mounted) {
-      return;
-    }
-    setState(() => _avisosSistema = concedido);
   }
 
   void _alGpsVigilancia(geo.Position pos) {
@@ -534,13 +637,17 @@ class _ConexionPageState extends State<ConexionPage> {
     }
     _muestraPrevia = actual;
     if (!calculo.valida) {
-      _ponerVelocidad('Sin cálculo', calculo.omision ?? 'GPS inestable.');
+      _registrarExceso(false);
       return;
     }
     _consultarLimite(actual, calculo);
   }
 
-  Future<void> _consultarLimite(MuestraGps muestra, CalculoVelocidad calculo) async {
+  Future<void> _consultarLimite(
+    MuestraGps muestra,
+    CalculoVelocidad calculo,
+  ) async {
+    await _elegirApi();
     final pedido = ++_pedidoVelocidad;
     final kmh = calculo.kmh!;
     try {
@@ -552,16 +659,16 @@ class _ConexionPageState extends State<ConexionPage> {
       if (rumbo != null) {
         parametros['rumbo'] = rumbo.toString();
       }
-      final uri = Uri.parse('$_apiBase/velocidad/limite').replace(queryParameters: parametros);
+      final uri = Uri.parse('$_apiBase/velocidad/limite')
+          .replace(queryParameters: parametros);
       final respuesta = await http.get(uri).timeout(const Duration(seconds: 8));
       if (!mounted || pedido != _pedidoVelocidad || !_vigilar) {
         return;
       }
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic> || cuerpo['ok'] != true) {
-        final detalle = cuerpo is Map ? cuerpo['detalle']?.toString() : null;
         await _cerrarAlertaVelocidad();
-        _ponerVelocidad('${kmh.round()} km/h', detalle ?? 'No pude consultar el límite.');
+        _registrarExceso(false);
         return;
       }
       final limite = LimiteCalle.fromJson(cuerpo);
@@ -570,66 +677,43 @@ class _ConexionPageState extends State<ConexionPage> {
         limiteKmh: limite.limiteKmh,
         enRm: limite.enRm,
       );
-      if (!limite.enRm) {
+      if (!limite.enRm || limite.limiteKmh == null) {
         await _cerrarAlertaVelocidad();
-        _ponerVelocidad(
-          '${kmh.round()} km/h',
-          'Fuera de la Región Metropolitana. Acá no aviso.',
-        );
+        _registrarExceso(false);
         return;
       }
-      if (limite.limiteKmh == null) {
-        await _cerrarAlertaVelocidad();
-        _ponerVelocidad(
-          '${kmh.round()} km/h',
-          limite.detalle.isEmpty ? 'No hay una calle cercana.' : limite.detalle,
-        );
-        return;
-      }
-      final calle = (limite.calle == null || limite.calle!.isEmpty) ? 'esta calle' : limite.calle!;
-      final origen = limite.fuente == 'osm' ? 'según la calle' : 'límite legal';
+      final calle = (limite.calle == null || limite.calle!.isEmpty)
+          ? 'esta calle'
+          : limite.calle!;
       if (exceso) {
         final titulo = 'Superaste el límite';
         final mensaje =
             'Vas a ${kmh.round()} km/h y el límite en $calle es ${limite.limiteKmh} km/h.';
-        final publicado = await publicarAlertaVelocidad(titulo: titulo, cuerpo: mensaje);
+        final publicado = await publicarAlertaVelocidad(
+          titulo: titulo,
+          cuerpo: mensaje,
+        );
         if (!mounted || pedido != _pedidoVelocidad || !_vigilar) {
           return;
         }
         if (publicado) {
           _avisosSistema = true;
         }
-        final aviso = publicado || _avisosSistema
-            ? mensaje
-            : '$mensaje Tocá la tarjeta para permitir el aviso del sistema.';
-        _ponerVelocidad('${kmh.round()} km/h', aviso, exceso: true);
+        _registrarExceso(true);
         return;
       }
       await _cerrarAlertaVelocidad();
-      _ponerVelocidad(
-        '${kmh.round()} km/h',
-        'Límite ${limite.limiteKmh} km/h · $origen · $calle',
-      );
-    } catch (error) {
+      _registrarExceso(false);
+    } catch (_) {
       if (!mounted || pedido != _pedidoVelocidad) {
         return;
       }
-      _ponerVelocidad('${kmh.round()} km/h', 'No pude consultar el límite. $error');
+      _registrarExceso(false);
     }
   }
 
-  Widget _tarjetaVelocidad() {
-    return TarjetaVelocidad(
-      activa: _vigilar,
-      exceso: _excesoVelocidad,
-      texto: _textoVelocidad,
-      detalle: _detalleVelocidad,
-      onCambiar: _cambiarVigilancia,
-      onTocar: _permitirAvisos,
-    );
-  }
-
   Future<void> _comprobar() async {
+    await _elegirApi();
     setState(() {
       _cargando = true;
       _errorRed = null;
@@ -662,13 +746,13 @@ class _ConexionPageState extends State<ConexionPage> {
   }
 
   Future<void> _cargarSiniestros({bool mundo = false}) async {
-    final pedido = ++_pedidoMarcas;
     double oeste = -180;
     double sur = -85;
     double este = 180;
     double norte = 85;
     var zoom = 1.1;
     final mapa = _mapa;
+    final epochLectura = _vistaEpoch;
     if (!mundo && mapa != null) {
       try {
         final camara = await mapa.getCameraState();
@@ -689,19 +773,37 @@ class _ConexionPageState extends State<ConexionPage> {
           norte = limites.northeast.coordinates.lat.toDouble();
         }
       } catch (error) {
-        if (!mounted || pedido != _pedidoMarcas) {
+        if (!mounted || epochLectura != _vistaEpoch) {
           return;
         }
         setState(() => _errorMarcas = 'No pude leer la vista del mapa. $error');
         return;
       }
     }
-    final clave =
-        '${oeste.toStringAsFixed(2)},${sur.toStringAsFixed(2)},${este.toStringAsFixed(2)},${norte.toStringAsFixed(2)},${zoom.toStringAsFixed(1)}';
-    if (clave == _vistaConsultada && _marcas != null) {
+    if (!mounted || epochLectura != _vistaEpoch) {
       return;
     }
-    if (!mounted || pedido != _pedidoMarcas) {
+    if (!mundo &&
+        _marcas != null &&
+        mismaVistaMapa(
+          oeste: oeste,
+          sur: sur,
+          este: este,
+          norte: norte,
+          zoom: zoom,
+          oestePrevio: _oesteVisto,
+          surPrevio: _surVisto,
+          estePrevio: _esteVisto,
+          nortePrevio: _norteVisto,
+          zoomPrevio: _zoomVisto,
+        )) {
+      _epochPintado = _vistaEpoch;
+      return;
+    }
+    final pedido = ++_pedidoMarcas;
+    final epoch = _vistaEpoch;
+    await _elegirApi();
+    if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
       return;
     }
     setState(() {
@@ -718,23 +820,42 @@ class _ConexionPageState extends State<ConexionPage> {
           'zoom': zoom.toString(),
         },
       );
-      final respuesta = await http.get(uri).timeout(const Duration(seconds: 20));
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 20));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
       if (cuerpo['ok'] != true) {
-        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo leer siniestros.');
+        throw FormatException(
+          cuerpo['detalle'] as String? ?? 'La API no pudo leer siniestros.',
+        );
       }
       final marcas = Marcas.fromJson(cuerpo);
-      if (!mounted || pedido != _pedidoMarcas) {
+      if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
         return;
       }
-      _vistaConsultada = clave;
       setState(() => _marcas = marcas);
       await _aplicarMarcas(marcas.geojson);
+      if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
+        return;
+      }
+      _oesteVisto = oeste;
+      _surVisto = sur;
+      _esteVisto = este;
+      _norteVisto = norte;
+      _zoomVisto = zoom;
+      _epochPintado = epoch;
+    } on TimeoutException {
+      if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
+        return;
+      }
+      setState(
+        () => _errorMarcas = 'La consulta tardó demasiado. Acercá el mapa para pintar las cuadras.',
+      );
     } catch (error) {
-      if (!mounted || pedido != _pedidoMarcas) {
+      if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
         return;
       }
       setState(() => _errorMarcas = 'No pude marcar los siniestros. $error');
@@ -747,6 +868,7 @@ class _ConexionPageState extends State<ConexionPage> {
 
   Future<void> _cargarIndice({bool mundo = false}) async {
     final pedido = ++_pedidoIndice;
+    final epoch = _vistaEpoch;
     double oeste = -180;
     double sur = -85;
     double este = 180;
@@ -771,14 +893,18 @@ class _ConexionPageState extends State<ConexionPage> {
           norte = limites.northeast.coordinates.lat.toDouble();
         }
       } catch (error) {
-        if (!mounted || pedido != _pedidoIndice) {
+        if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
           return;
         }
         setState(() => _errorIndice = 'No pude leer la vista del mapa. $error');
         return;
       }
     }
-    if (!mounted || pedido != _pedidoIndice) {
+    if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
+      return;
+    }
+    await _elegirApi();
+    if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
       return;
     }
     setState(() {
@@ -797,15 +923,19 @@ class _ConexionPageState extends State<ConexionPage> {
           'limit': '4000',
         },
       );
-      final respuesta = await http.get(uri).timeout(const Duration(seconds: 20));
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 20));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
       if (cuerpo['ok'] != true) {
-        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo leer el indice.');
+        throw FormatException(
+          cuerpo['detalle'] as String? ?? 'La API no pudo leer el indice.',
+        );
       }
-      if (!mounted || pedido != _pedidoIndice) {
+      if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
         return;
       }
       setState(() {
@@ -817,8 +947,17 @@ class _ConexionPageState extends State<ConexionPage> {
             : '{"type":"FeatureCollection","features":[]}';
       });
       await _aplicarIndice(_indiceGeojson!);
+      if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
+        return;
+      }
+      _epochPintado = epoch;
+    } on TimeoutException {
+      if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
+        return;
+      }
+      setState(() => _errorIndice = 'La consulta del índice tardó demasiado.');
     } catch (error) {
-      if (!mounted || pedido != _pedidoIndice) {
+      if (!mounted || pedido != _pedidoIndice || epoch != _vistaEpoch) {
         return;
       }
       setState(() => _errorIndice = 'No pude cargar el indice. $error');
@@ -830,6 +969,7 @@ class _ConexionPageState extends State<ConexionPage> {
   }
 
   Future<void> _cargarResumenIndice() async {
+    await _elegirApi();
     setState(() {
       _errorResumenIndice = null;
     });
@@ -840,23 +980,36 @@ class _ConexionPageState extends State<ConexionPage> {
           'franja_horaria': _franjaIndice,
         },
       );
-      final respuesta = await http.get(uri).timeout(const Duration(seconds: 12));
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 12));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
       if (cuerpo['ok'] != true) {
-        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo resumir el indice.');
+        throw FormatException(
+          cuerpo['detalle'] as String? ?? 'La API no pudo resumir el indice.',
+        );
       }
       if (!mounted) {
         return;
       }
       setState(() => _resumenIndice = ResumenIndice.fromJson(cuerpo));
+    } on TimeoutException {
+      if (!mounted) {
+        return;
+      }
+      setState(
+        () => _errorResumenIndice = 'El resumen del índice tardó demasiado.',
+      );
     } catch (error) {
       if (!mounted) {
         return;
       }
-      setState(() => _errorResumenIndice = 'No pude cargar resumen del indice. $error');
+      setState(
+        () => _errorResumenIndice = 'No pude cargar resumen del indice. $error',
+      );
     }
   }
 
@@ -866,13 +1019,15 @@ class _ConexionPageState extends State<ConexionPage> {
     if (lng == null || lat == null) {
       return;
     }
+    await _elegirApi();
     final pedido = ++_pedidoResumenZona;
     setState(() {
       _cargandoResumenZona = true;
       _errorResumenZona = null;
     });
     try {
-      final radio = propiedades['radio']?.toString() ??
+      final radio =
+          propiedades['radio']?.toString() ??
           (propiedades['agrupado'] == true ? '700' : '350');
       final uri = Uri.parse('$_apiBase/siniestros/zona/resumen').replace(
         queryParameters: {
@@ -881,13 +1036,17 @@ class _ConexionPageState extends State<ConexionPage> {
           'radio_m': radio,
         },
       );
-      final respuesta = await http.get(uri).timeout(const Duration(seconds: 12));
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 12));
       final cuerpo = jsonDecode(respuesta.body);
       if (cuerpo is! Map<String, dynamic>) {
         throw const FormatException('La API no devolvió un objeto JSON.');
       }
       if (cuerpo['ok'] != true) {
-        throw FormatException(cuerpo['detalle'] as String? ?? 'La API no pudo resumir la zona.');
+        throw FormatException(
+          cuerpo['detalle'] as String? ?? 'La API no pudo resumir la zona.',
+        );
       }
       if (!mounted || pedido != _pedidoResumenZona) {
         return;
@@ -897,7 +1056,9 @@ class _ConexionPageState extends State<ConexionPage> {
       if (!mounted || pedido != _pedidoResumenZona) {
         return;
       }
-      setState(() => _errorResumenZona = 'No pude cargar resumen de zona. $error');
+      setState(
+        () => _errorResumenZona = 'No pude cargar resumen de zona. $error',
+      );
     } finally {
       if (mounted && pedido == _pedidoResumenZona) {
         setState(() => _cargandoResumenZona = false);
@@ -905,9 +1066,64 @@ class _ConexionPageState extends State<ConexionPage> {
     }
   }
 
-  void _programarVista() {
+  void _olvidarVista() {
+    _oesteVisto = null;
+    _surVisto = null;
+    _esteVisto = null;
+    _norteVisto = null;
+    _zoomVisto = null;
+    _epochPintado = -1;
+  }
+
+  /// Cada movimiento reinicia la espera. Si el mapa queda quieto más de un
+  /// segundo, se vuelven a pintar las cuadras enfocadas y se dejan así hasta
+  /// el próximo movimiento.
+  void _alMoverCamara(CameraChangedEventData evento) {
+    final camara = evento.cameraState;
+    final lng = camara.center.coordinates.lng.toDouble();
+    final lat = camara.center.coordinates.lat.toDouble();
+    final zoom = camara.zoom;
+    final bearing = camara.bearing;
+    final pitch = camara.pitch;
+    final previo = _camLng;
+    if (previo != null &&
+        _camLat != null &&
+        _camZoom != null &&
+        _camBearing != null &&
+        _camPitch != null &&
+        (lng - previo).abs() < 0.00002 &&
+        (lat - _camLat!).abs() < 0.00002 &&
+        (zoom - _camZoom!).abs() < 0.01 &&
+        (bearing - _camBearing!).abs() < 0.4 &&
+        (pitch - _camPitch!).abs() < 0.4) {
+      return;
+    }
+    _camLng = lng;
+    _camLat = lat;
+    _camZoom = zoom;
+    _camBearing = bearing;
+    _camPitch = pitch;
+    _vistaEpoch++;
+    _programarVista();
+  }
+
+  void _alQuedarQuieto() {
+    if (_vistaEpoch == _epochPintado) {
+      return;
+    }
+    _programarVista(reiniciar: false);
+  }
+
+  void _programarVista({bool reiniciar = true}) {
+    if (!reiniciar && (_reintentoVista?.isActive ?? false)) {
+      return;
+    }
     _reintentoVista?.cancel();
-    _reintentoVista = Timer(const Duration(milliseconds: 350), () {
+    final epoch = _vistaEpoch;
+    _reintentoVista = Timer(const Duration(seconds: 1), () {
+      if (!mounted || epoch != _vistaEpoch) {
+        return;
+      }
       if (_modoIndice) {
         _cargarIndice();
       } else {
@@ -929,10 +1145,14 @@ class _ConexionPageState extends State<ConexionPage> {
       'siniestros-relleno-bajo',
       'siniestros-relleno-medio',
       'siniestros-relleno-alto',
+      'siniestros-achurado',
     ];
     for (final id in rellenos) {
       try {
-        await mapa.moveStyleLayer(id, LayerPosition(below: 'tunnel-minor-case'));
+        await mapa.moveStyleLayer(
+          id,
+          LayerPosition(below: 'tunnel-minor-case'),
+        );
       } catch (_) {}
     }
     const agua = [
@@ -944,7 +1164,10 @@ class _ConexionPageState extends State<ConexionPage> {
     ];
     for (final id in agua) {
       try {
-        await mapa.moveStyleLayer(id, LayerPosition(below: 'tunnel-minor-case'));
+        await mapa.moveStyleLayer(
+          id,
+          LayerPosition(below: 'tunnel-minor-case'),
+        );
       } catch (_) {}
     }
   }
@@ -966,6 +1189,11 @@ class _ConexionPageState extends State<ConexionPage> {
     _fuenteIndice = fuenteIndice;
     await mapa.addSource(fuente);
     await mapa.addSource(fuenteIndice);
+    await mapa.addImage(
+      'sigis-achurado-rojo',
+      2,
+      StyleImage.rgba(width: 64, height: 64, pixels: _achuradoRojo()),
+    );
     await mapa.addLayer(
       LineLayer(
         id: 'indice-tramos-lineas',
@@ -985,7 +1213,10 @@ class _ConexionPageState extends State<ConexionPage> {
         lineWidthExpression: const [
           'interpolate',
           ['linear'],
-          ['to-number', ['get', 'indice_0_1']],
+          [
+            'to-number',
+            ['get', 'indice_0_1'],
+          ],
           0,
           1.0,
           1,
@@ -1032,6 +1263,19 @@ class _ConexionPageState extends State<ConexionPage> {
         fillOpacity: 0.86,
       ),
     );
+    await mapa.addLayer(
+      FillLayer(
+        id: 'siniestros-achurado',
+        sourceId: 'siniestros',
+        filter: const [
+          '==',
+          ['get', 'achurado'],
+          true,
+        ],
+        fillPattern: 'sigis-achurado-rojo',
+        fillOpacity: 1,
+      ),
+    );
     await _ponerRellenoBajoLasCalles(mapa);
     mapa.addInteraction(
       TapInteraction(
@@ -1061,6 +1305,13 @@ class _ConexionPageState extends State<ConexionPage> {
         radius: 12,
       ),
     );
+    mapa.addInteraction(
+      TapInteraction(
+        FeaturesetDescriptor(layerId: 'siniestros-achurado'),
+        (feature, _) => _elegir(feature.properties),
+        radius: 8,
+      ),
+    );
     final fuenteRutas = GeoJsonSource(
       id: 'rutas-riesgo',
       data: '{"type":"FeatureCollection","features":[]}',
@@ -1085,17 +1336,33 @@ class _ConexionPageState extends State<ConexionPage> {
           '#D4533E',
           'medio',
           '#E39B2B',
+          'red',
+          '#C8102E',
           '#1B7F4E',
         ],
         lineWidthExpression: const [
           'case',
-          ['==', ['to-number', ['get', 'seleccionada']], 1],
+          [
+            '==',
+            [
+              'to-number',
+              ['get', 'seleccionada'],
+            ],
+            1,
+          ],
           7,
           3.5,
         ],
         lineOpacityExpression: const [
           'case',
-          ['==', ['to-number', ['get', 'seleccionada']], 1],
+          [
+            '==',
+            [
+              'to-number',
+              ['get', 'seleccionada'],
+            ],
+            1,
+          ],
           0.95,
           0.38,
         ],
@@ -1141,7 +1408,9 @@ class _ConexionPageState extends State<ConexionPage> {
     await _asegurarCapas();
     await _fuente?.updateGeoJSON(geojson);
     if (!_modoIndice) {
-      await _fuenteIndice?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+      await _fuenteIndice?.updateGeoJSON(
+        '{"type":"FeatureCollection","features":[]}',
+      );
     }
   }
 
@@ -1149,7 +1418,9 @@ class _ConexionPageState extends State<ConexionPage> {
     await _asegurarCapas();
     await _fuenteIndice?.updateGeoJSON(geojson);
     if (_modoIndice) {
-      await _fuente?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+      await _fuente?.updateGeoJSON(
+        '{"type":"FeatureCollection","features":[]}',
+      );
     }
   }
 
@@ -1162,6 +1433,7 @@ class _ConexionPageState extends State<ConexionPage> {
       _seleccionDetalle = propiedades['detalle']?.toString() ?? '';
       _resumenZona = null;
       _errorResumenZona = null;
+      _panelZonaCerrado = false;
     });
     _cargarResumenZona(propiedades);
   }
@@ -1172,7 +1444,8 @@ class _ConexionPageState extends State<ConexionPage> {
     }
     final indice = propiedades['indice_0_100']?.toString() ?? '-';
     final nivel = propiedades['nivel_4']?.toString() ?? 'sin nivel';
-    final clase = propiedades['clase_via_preliminar']?.toString() ?? 'sin clase';
+    final clase =
+        propiedades['clase_via_preliminar']?.toString() ?? 'sin clase';
     final siniestros = propiedades['siniestros_n']?.toString() ?? '0';
     setState(() {
       _seleccionTitulo = 'Indice $indice · $nivel';
@@ -1187,29 +1460,83 @@ class _ConexionPageState extends State<ConexionPage> {
     return _opciones[_seleccionRuta.clamp(0, _opciones.length - 1)];
   }
 
+  void _escribirCampo(TextEditingController controlador, String texto) {
+    _silencioCampo = true;
+    controlador.value = TextEditingValue(
+      text: texto,
+      selection: TextSelection.collapsed(offset: texto.length),
+    );
+    _silencioCampo = false;
+  }
+
+  bool get _origenSigueSiendoGps =>
+      _origenManual == null &&
+      (_origenCtrl.text.isEmpty || _origenCtrl.text == _etiquetaGps);
+
   void _alEscribirDestino(String texto) {
-    setState(() {});
+    if (_silencioCampo) {
+      return;
+    }
+    setState(() => _buscandoOrigen = false);
     _busquedaTimer?.cancel();
     _busquedaTimer = Timer(const Duration(milliseconds: 350), () {
-      _buscarDestino(texto);
+      _buscarCampo(texto, origen: false);
     });
   }
 
-  Future<void> _buscarDestino(String texto) async {
-    if (!tokenMapboxValido(accessToken) || texto.trim().length < 3) {
+  void _alEscribirOrigen(String texto) {
+    if (_silencioCampo) {
+      return;
+    }
+    setState(() {
+      _buscandoOrigen = true;
+      if (texto.trim() != _etiquetaGps) {
+        _origenManual = null;
+      }
+    });
+    _busquedaTimer?.cancel();
+    _busquedaTimer = Timer(const Duration(milliseconds: 350), () {
+      _buscarCampo(texto, origen: true);
+    });
+  }
+
+  void _focoOrigen() {
+    setState(() {
+      _buscandoOrigen = true;
+      if (_origenCtrl.text == _etiquetaGps) {
+        _sugerencias = const [];
+      }
+    });
+  }
+
+  void _focoDestino() {
+    setState(() {
+      _buscandoOrigen = false;
+      _sugerencias = const [];
+    });
+  }
+
+  Future<void> _buscarCampo(String texto, {required bool origen}) async {
+    final consulta = texto.trim();
+    final esLaUbicacion = origen && consulta == _etiquetaGps.trim();
+    if (!tokenMapboxValido(accessToken) ||
+        consulta.length < 3 ||
+        esLaUbicacion) {
       if (mounted) {
         setState(() => _sugerencias = const []);
       }
       return;
     }
     try {
+      final ancla = _origenManual ?? _origenNav;
       final lugares = await buscarLugares(
         token: accessToken,
-        consulta: texto,
-        cercaLng: _origenNav?.lng ?? -70.65,
-        cercaLat: _origenNav?.lat ?? -33.45,
+        consulta: consulta,
+        cercaLng: ancla?.lng ?? -70.65,
+        cercaLat: ancla?.lat ?? -33.45,
       );
-      if (!mounted || _destinoCtrl.text.trim() != texto.trim()) {
+      final actual = origen ? _origenCtrl.text : _destinoCtrl.text;
+      if (!mounted || actual.trim() != consulta || _buscandoOrigen != origen) {
         return;
       }
       setState(() => _sugerencias = lugares);
@@ -1220,14 +1547,153 @@ class _ConexionPageState extends State<ConexionPage> {
     }
   }
 
+  Future<void> _enviarOrigen(String texto) async {
+    if (_buscandoOrigen && _sugerencias.isNotEmpty) {
+      await _elegirOrigen(_sugerencias.first);
+      return;
+    }
+    final consulta = texto.trim();
+    if (consulta.length < 3 || consulta == _etiquetaGps.trim()) {
+      return;
+    }
+    _busquedaTimer?.cancel();
+    await _buscarCampo(consulta, origen: true);
+    if (!mounted || !_buscandoOrigen || _sugerencias.isEmpty) {
+      return;
+    }
+    await _elegirOrigen(_sugerencias.first);
+  }
+
   Future<void> _elegirDestino(Lugar lugar) async {
-    _destinoCtrl.text = lugar.nombre;
+    _escribirCampo(_destinoCtrl, lugar.nombre);
     setState(() {
       _destinoNav = lugar;
       _sugerencias = const [];
+      _buscandoOrigen = false;
       _navegando = false;
     });
     await _pedirOpciones();
+  }
+
+  Future<void> _elegirOrigen(Lugar lugar) async {
+    final elegido = Lugar(
+      nombre: lugar.nombre,
+      detalle: lugar.detalle,
+      lng: lugar.lng,
+      lat: lugar.lat,
+    );
+    _origenManual = elegido;
+    _origenNav = elegido;
+    _escribirCampo(_origenCtrl, lugar.nombre);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _sugerencias = const [];
+      _buscandoOrigen = false;
+    });
+    if (_destinoNav != null) {
+      await _pedirOpciones();
+    } else {
+      await _volar(lugar.lng, lugar.lat, 15);
+    }
+  }
+
+  Future<void> _limpiarOrigen() async {
+    _origenManual = null;
+    _busquedaTimer?.cancel();
+    _etiquetaGps = '';
+    _escribirCampo(_origenCtrl, '');
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _sugerencias = const [];
+      _buscandoOrigen = false;
+    });
+    final lugar = await _ubicacionActual();
+    if (!mounted || lugar == null || _origenManual != null) {
+      return;
+    }
+    await _aplicarGps(lugar, reconocer: true);
+    if (_destinoNav != null) {
+      await _pedirOpciones();
+    }
+  }
+
+  Future<void> _aplicarGps(Lugar lugar, {bool reconocer = false}) async {
+    if (_origenManual != null) {
+      return;
+    }
+    final visible = _etiquetaGps.isEmpty ? 'Tu ubicación' : _etiquetaGps;
+    _origenNav = Lugar(
+      nombre: visible,
+      detalle: 'Tu ubicación',
+      lng: lugar.lng,
+      lat: lugar.lat,
+      esAqui: true,
+    );
+    if (_origenCtrl.text.isEmpty || _origenCtrl.text == _etiquetaGps) {
+      _etiquetaGps = visible;
+      if (_origenCtrl.text != visible) {
+        _escribirCampo(_origenCtrl, visible);
+      }
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    await _mostrarPuck();
+    if (reconocer) {
+      unawaited(_reconocerCalle(lugar));
+    }
+  }
+
+  Future<void> _reconocerCalle(Lugar aqui) async {
+    if (!tokenMapboxValido(accessToken) || _origenManual != null) {
+      return;
+    }
+    try {
+      final lugares = await buscarLugares(
+        token: accessToken,
+        consulta: '${aqui.lng},${aqui.lat}',
+        inverso: true,
+      );
+      if (!mounted || _origenManual != null || lugares.isEmpty) {
+        return;
+      }
+      if (_origenCtrl.text.isNotEmpty &&
+          _etiquetaGps.isNotEmpty &&
+          _origenCtrl.text != _etiquetaGps) {
+        return;
+      }
+      final primero = lugares.first;
+      final calle = primero.detalle.isNotEmpty
+          ? primero.detalle
+          : primero.nombre;
+      if (calle.isEmpty || calle == _etiquetaGps) {
+        return;
+      }
+      _etiquetaGps = calle;
+      _origenNav = Lugar(
+        nombre: calle,
+        detalle: 'Tu ubicación',
+        lng: aqui.lng,
+        lat: aqui.lat,
+        esAqui: true,
+      );
+      _escribirCampo(_origenCtrl, calle);
+      if (mounted) {
+        setState(() {});
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _mostrarPuck() async {
+    try {
+      await _mapa?.location.updateSettings(
+        LocationComponentSettings(enabled: true, pulsingEnabled: true),
+      );
+    } catch (_) {}
   }
 
   void _cambiarPerfil(String perfil) {
@@ -1255,7 +1721,9 @@ class _ConexionPageState extends State<ConexionPage> {
       _pasoNav = 0;
       _seleccionRuta = 0;
     });
-    await _fuenteRutas?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    await _fuenteRutas?.updateGeoJSON(
+      '{"type":"FeatureCollection","features":[]}',
+    );
   }
 
   Future<Lugar?> _ubicacionActual() async {
@@ -1294,12 +1762,7 @@ class _ConexionPageState extends State<ConexionPage> {
         lat: pos.latitude,
         esAqui: true,
       );
-      _origenNav = lugar;
-      try {
-        await _mapa?.location.updateSettings(
-          LocationComponentSettings(enabled: true, pulsingEnabled: true),
-        );
-      } catch (_) {}
+      await _mostrarPuck();
       return lugar;
     } catch (error) {
       if (mounted) {
@@ -1314,7 +1777,45 @@ class _ConexionPageState extends State<ConexionPage> {
     if (lugar == null) {
       return;
     }
+    if (_origenManual == null) {
+      await _aplicarGps(
+        lugar,
+        reconocer: _etiquetaGps.isEmpty || _etiquetaGps == 'Tu ubicación',
+      );
+    }
     await _volar(lugar.lng, lugar.lat, 15);
+  }
+
+  Future<Lugar?> _origenDeLaRuta() async {
+    final manual = _origenManual;
+    if (manual != null) {
+      return manual;
+    }
+    final fresco = await _ubicacionActual();
+    if (_origenManual != null) {
+      return _origenManual;
+    }
+    if (fresco == null) {
+      final conocido = _origenNav;
+      if (conocido != null && conocido.esAqui) {
+        return conocido;
+      }
+      return null;
+    }
+    final nombre = _etiquetaGps.isEmpty ? 'Tu ubicación' : _etiquetaGps;
+    final lugar = Lugar(
+      nombre: nombre,
+      detalle: 'Tu ubicación',
+      lng: fresco.lng,
+      lat: fresco.lat,
+      esAqui: true,
+    );
+    _origenNav = lugar;
+    if (_origenCtrl.text.isEmpty) {
+      _etiquetaGps = 'Tu ubicación';
+      _escribirCampo(_origenCtrl, 'Tu ubicación');
+    }
+    return lugar;
   }
 
   Future<void> _cambiarZoom(double delta) async {
@@ -1345,7 +1846,8 @@ class _ConexionPageState extends State<ConexionPage> {
       _errorRuta = null;
       _navegando = false;
     });
-    final origen = await _ubicacionActual();
+    await _elegirApi();
+    final origen = await _origenDeLaRuta();
     if (origen == null) {
       if (mounted) {
         setState(() => _cargandoRuta = false);
@@ -1362,7 +1864,9 @@ class _ConexionPageState extends State<ConexionPage> {
           'perfil': _perfilNav,
         },
       );
-      final respuesta = await http.get(uri).timeout(const Duration(seconds: 50));
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 50));
       final cuerpo = jsonDecode(respuesta.body);
       final opciones = opcionesDesdeJson(cuerpo);
       if (!mounted) {
@@ -1373,6 +1877,7 @@ class _ConexionPageState extends State<ConexionPage> {
         _seleccionRuta = 0;
         _pasoNav = 0;
         _origenNav = origen;
+        _panelInferiorAbierto = true;
       });
       await _dibujarRutas();
       await _encuadrarRutas();
@@ -1403,7 +1908,9 @@ class _ConexionPageState extends State<ConexionPage> {
       return;
     }
     await _asegurarCapas();
-    await _fuenteIndice?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
+    await _fuenteIndice?.updateGeoJSON(
+      '{"type":"FeatureCollection","features":[]}',
+    );
     await _fuente?.updateGeoJSON('{"type":"FeatureCollection","features":[]}');
     await _fuenteRutas?.updateGeoJSON(
       geojsonDeOpciones(
@@ -1484,27 +1991,20 @@ class _ConexionPageState extends State<ConexionPage> {
     await _posicion?.cancel();
     _ultimaPosicionCamara = null;
     _ultimaCamaraNav = null;
-    _posicion = geo.Geolocator.getPositionStream(
-      locationSettings: const geo.LocationSettings(
-        accuracy: geo.LocationAccuracy.high,
-        distanceFilter: 8,
-      ),
-    ).listen((pos) {
-      if (!mounted || !_navegando) {
-        return;
-      }
-      setState(() {
-        _origenNav = Lugar(
-          nombre: 'Tu ubicación',
-          detalle: 'Ubicación del dispositivo',
-          lng: pos.longitude,
-          lat: pos.latitude,
-          esAqui: true,
-        );
-      });
-      _actualizarCamaraNavegacion(pos);
-      _avanzarPaso(pos.longitude, pos.latitude);
-    });
+    _posicion =
+        geo.Geolocator.getPositionStream(
+          locationSettings: const geo.LocationSettings(
+            accuracy: geo.LocationAccuracy.high,
+            distanceFilter: 8,
+          ),
+        ).listen((pos) {
+          if (!mounted || !_navegando) {
+            return;
+          }
+          setState(() => _posicionViva = pos);
+          _actualizarCamaraNavegacion(pos);
+          _avanzarPaso(pos.longitude, pos.latitude);
+        });
   }
 
   Future<void> _actualizarCamaraNavegacion(geo.Position posicion) async {
@@ -1519,7 +2019,10 @@ class _ConexionPageState extends State<ConexionPage> {
       return;
     }
 
-    double? bearing = _rumboASiguientePaso(posicion.longitude, posicion.latitude);
+    double? bearing = _rumboASiguientePaso(
+      posicion.longitude,
+      posicion.latitude,
+    );
     final anterior = _ultimaPosicionCamara;
     if (bearing == null && anterior != null) {
       bearing = _rumbo(
@@ -1534,7 +2037,9 @@ class _ConexionPageState extends State<ConexionPage> {
 
     await mapa.flyTo(
       CameraOptions(
-        center: Point(coordinates: Position(posicion.longitude, posicion.latitude)),
+        center: Point(
+          coordinates: Position(posicion.longitude, posicion.latitude),
+        ),
         zoom: 17.6,
         pitch: 68,
         bearing: bearing,
@@ -1573,10 +2078,10 @@ class _ConexionPageState extends State<ConexionPage> {
   }
 
   String _textoPaso(PasoNav paso) {
-    final origen = _origenNav;
-    if (origen != null && paso.lng != null && paso.lat != null) {
+    final viva = _posicionViva;
+    if (viva != null && paso.lng != null && paso.lat != null) {
       return textoDistancia(
-        distanciaMetros(origen.lng, origen.lat, paso.lng!, paso.lat!),
+        distanciaMetros(viva.longitude, viva.latitude, paso.lng!, paso.lat!),
       );
     }
     return textoDistancia(paso.distanciaMetros);
@@ -1620,7 +2125,6 @@ class _ConexionPageState extends State<ConexionPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('SIGIS')),
       body: tokenMapboxValido(accessToken) ? _conMapa() : _sinMapa(),
     );
   }
@@ -1629,24 +2133,18 @@ class _ConexionPageState extends State<ConexionPage> {
     final texto = accessToken.isEmpty
         ? 'La API se puede probar igual. Para ver el mapa mundi, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.'
         : 'El token de Mapbox parece de ejemplo o inválido. Reemplazá ACCESS_TOKEN por uno real (pk...) y relanza flutter run.';
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-          child: _tarjeta(),
-        ),
-        if (widget.autocomprobar)
+    return SafeArea(
+      child: Column(
+        children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: _tarjetaVelocidad(),
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: _tarjeta(),
           ),
-        Expanded(
-          child: _Aviso(
-            titulo: 'Token de Mapbox no válido',
-            texto: texto,
+          Expanded(
+            child: _Aviso(titulo: 'Token de Mapbox no válido', texto: texto),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -1656,35 +2154,57 @@ class _ConexionPageState extends State<ConexionPage> {
     final paso = elegida == null || elegida.pasos.isEmpty
         ? null
         : elegida.pasos[_pasoNav.clamp(0, elegida.pasos.length - 1)];
+    final arriba = MediaQuery.viewPaddingOf(context).top;
+    final mostrarZona = hayRuta && !_modoIndice && !_panelZonaCerrado;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _ubicarBrujula();
+      _subirControles();
+    });
     return Stack(
       children: [
-        Positioned.fill(child: _mapaWidget()),
-        if (_navegando && paso != null)
-          Positioned(
-            left: 12,
-            right: 12,
-            top: 12,
-            child: BannerManiobra(paso: paso, distancia: _textoPaso(paso)),
-          )
-        else
-          Positioned(
-            left: 12,
-            right: 12,
-            top: 12,
-            child: BarraBusqueda(
-              controlador: _destinoCtrl,
-              perfil: _perfilNav,
-              origen: _origenNav == null ? null : 'Desde tu ubicación',
-              sugerencias: _sugerencias,
-              onCambio: _alEscribirDestino,
-              onPerfil: _cambiarPerfil,
-              onLimpiar: _limpiarDestino,
-              onElegir: _elegirDestino,
+        Positioned.fill(
+          child: KeyedSubtree(key: _mapaKey, child: _mapaWidget()),
+        ),
+        Positioned(
+          left: 12,
+          right: 12,
+          top: arriba + 8,
+          child: KeyedSubtree(
+            key: _barraSuperiorKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _navegando && paso != null
+                    ? BannerManiobra(paso: paso, distancia: _textoPaso(paso))
+                    : BarraBusqueda(
+                        controlador: _destinoCtrl,
+                        controladorOrigen: _origenCtrl,
+                        perfil: _perfilNav,
+                        sugerencias: _sugerencias,
+                        onCambio: _alEscribirDestino,
+                        onCambioOrigen: _alEscribirOrigen,
+                        onPerfil: _cambiarPerfil,
+                        onLimpiar: _limpiarDestino,
+                        onLimpiarOrigen: _limpiarOrigen,
+                        onElegir: _elegirDestino,
+                        onElegirOrigen: _elegirOrigen,
+                        onEnviarOrigen: _enviarOrigen,
+                        onFocoOrigen: _focoOrigen,
+                        onFocoDestino: _focoDestino,
+                        editandoOrigen: _buscandoOrigen,
+                        origenEsUbicacion: _origenSigueSiendoGps,
+                      ),
+                if (mostrarZona) ...[
+                  const SizedBox(height: 8),
+                  _panelZonaCompacto(),
+                ],
+              ],
             ),
           ),
+        ),
         Positioned(
           right: 16,
-          bottom: hayRuta ? 300 : 210,
+          bottom: _abajoControles,
           child: Column(
             children: [
               FloatingActionButton.small(
@@ -1718,16 +2238,21 @@ class _ConexionPageState extends State<ConexionPage> {
             left: 0,
             right: 0,
             bottom: 0,
-            child: HojaRuta(
-              opciones: _opciones,
-              seleccion: _seleccionRuta,
-              navegando: _navegando,
-              cargando: _cargandoRuta,
-              error: _errorRuta,
-              llegada: _llegada(),
-              onElegir: _elegirOpcion,
-              onIniciar: _iniciarRuta,
-              onSalir: _salirNavegacion,
+            child: KeyedSubtree(
+              key: _panelInferiorKey,
+              child: HojaRuta(
+                opciones: _opciones,
+                seleccion: _seleccionRuta,
+                navegando: _navegando,
+                cargando: _cargandoRuta,
+                error: _errorRuta,
+                llegada: _llegada(),
+                abierto: _panelInferiorAbierto,
+                onAlternar: _alternarPanelInferior,
+                onElegir: _elegirOpcion,
+                onIniciar: _iniciarRuta,
+                onSalir: _salirNavegacion,
+              ),
             ),
           )
         else
@@ -1735,24 +2260,74 @@ class _ConexionPageState extends State<ConexionPage> {
             left: 12,
             right: 12,
             bottom: 12,
-            child: _barraMarcas(),
-          ),
-        if (hayRuta && !_modoIndice)
-          Positioned(
-            left: 12,
-            right: 12,
-            bottom: 220,
-            child: _panelZonaCompacto(),
-          ),
-        if (widget.autocomprobar)
-          Positioned(
-            left: 12,
-            right: 12,
-            top: _navegando ? 108 : 158,
-            child: _tarjetaVelocidad(),
+            child: KeyedSubtree(key: _panelInferiorKey, child: _barraMarcas()),
           ),
       ],
     );
+  }
+
+  void _alternarPanelInferior() {
+    setState(() => _panelInferiorAbierto = !_panelInferiorAbierto);
+  }
+
+  void _ubicarBrujula() {
+    final mapa = _mapa;
+    final barra = _barraSuperiorKey.currentContext?.findRenderObject();
+    final mapaCaja = _mapaKey.currentContext?.findRenderObject();
+    if (!mounted ||
+        mapa == null ||
+        barra is! RenderBox ||
+        !barra.hasSize ||
+        mapaCaja is! RenderBox ||
+        !mapaCaja.hasSize) {
+      return;
+    }
+    final topeMapa = mapaCaja.localToGlobal(Offset.zero).dy;
+    final fondoBarra = barra.localToGlobal(Offset(0, barra.size.height)).dy;
+    final margen = fondoBarra - topeMapa + 12;
+    if (margen < 0 || (_margenBrujula - margen).abs() < 1) {
+      return;
+    }
+    _margenBrujula = margen;
+    unawaited(
+      mapa.compass
+          .updateSettings(
+            CompassSettings(
+              enabled: true,
+              visibility: true,
+              position: OrnamentPosition.TOP_RIGHT,
+              marginTop: margen,
+              marginRight: 16,
+            ),
+          )
+          .then(
+            (_) {},
+            onError: (Object _) {
+              _margenBrujula = -1;
+            },
+          ),
+    );
+  }
+
+  void _subirControles() {
+    final panel = _panelInferiorKey.currentContext?.findRenderObject();
+    final mapaCaja = _mapaKey.currentContext?.findRenderObject();
+    if (!mounted ||
+        panel is! RenderBox ||
+        !panel.hasSize ||
+        mapaCaja is! RenderBox ||
+        !mapaCaja.hasSize) {
+      return;
+    }
+    final fondoMapa = mapaCaja
+        .localToGlobal(Offset(0, mapaCaja.size.height))
+        .dy;
+    final topePanel = panel.localToGlobal(Offset.zero).dy;
+    final bottom = fondoMapa - topePanel + 12;
+    if (bottom < 0 || (_abajoControles - bottom).abs() < 1) {
+      return;
+    }
+    setState(() => _abajoControles = bottom);
   }
 
   Widget _panelZonaCompacto() {
@@ -1768,11 +2343,27 @@ class _ConexionPageState extends State<ConexionPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Row(
+            Row(
               children: [
-                Icon(Icons.info_outline, size: 16, color: colorSigis),
-                SizedBox(width: 6),
-                Text('Panel de zona', style: TextStyle(fontWeight: FontWeight.w700)),
+                const Icon(Icons.info_outline, size: 16, color: colorSigis),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    'Panel de zona',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Cerrar',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  onPressed: () => setState(() => _panelZonaCerrado = true),
+                  icon: const Icon(Icons.close, size: 18, color: colorSigis),
+                ),
               ],
             ),
             const SizedBox(height: 6),
@@ -1803,7 +2394,11 @@ class _ConexionPageState extends State<ConexionPage> {
       key: const ValueKey('mapa-mundi'),
       styleUri: MapboxStyles.MAPBOX_STREETS,
       viewport: _vistaMundo,
-      onMapCreated: (mapa) => _mapa = mapa,
+      onMapCreated: (mapa) {
+        _mapa = mapa;
+        _margenBrujula = -1;
+        WidgetsBinding.instance.addPostFrameCallback((_) => _ubicarBrujula());
+      },
       onStyleLoadedListener: (_) {
         _estiloListo = true;
         _centrarInicioInteligente();
@@ -1823,7 +2418,8 @@ class _ConexionPageState extends State<ConexionPage> {
           }
         }
       },
-      onMapIdleListener: (_) => _programarVista(),
+      onCameraChangeListener: _alMoverCamara,
+      onMapIdleListener: (_) => _alQuedarQuieto(),
       onMapLoadErrorListener: (evento) {
         if (!mounted) {
           return;
@@ -1844,7 +2440,7 @@ class _ConexionPageState extends State<ConexionPage> {
       compacto: compacto,
       onProbar: () {
         _comprobar();
-        _vistaConsultada = null;
+        _olvidarVista();
         _cargarSiniestros();
         _cargarIndice();
         _cargarResumenIndice();
@@ -1858,215 +2454,293 @@ class _ConexionPageState extends State<ConexionPage> {
     final resumenZona = _resumenZona;
     final scheme = Theme.of(context).colorScheme;
     final texto = _modoIndice
-      ? (_errorIndice ??
-        (_indiceTotal == null
-          ? 'Cargando riesgo de tramos...'
-          : '${_miles(_indiceTotal!)} tramos en ventana. ${_miles(_indiceDevueltos ?? 0)} tramos consultados en esta vista.'))
-      : (_errorMarcas ??
-        (marcas == null
-          ? 'Cargando siniestros cercanos...'
-          : marcas.agrupados
-          ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas visibles en esta área.'
-          : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.'));
+        ? (_errorIndice ??
+              (_indiceTotal == null
+                  ? 'Cargando riesgo de tramos...'
+                  : '${_miles(_indiceTotal!)} tramos en ventana. ${_miles(_indiceDevueltos ?? 0)} tramos consultados en esta vista.'))
+        : (_errorMarcas ??
+              (marcas == null
+                  ? 'Cargando siniestros cercanos...'
+                  : marcas.aviso ??
+                        (marcas.agrupados
+                            ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas visibles en esta área.'
+                            : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.')));
     final ayuda = _modoIndice
-      ? 'Estás viendo riesgo por tramos y horario.'
-      : (marcas == null
-          ? null
-          : marcas.agrupados
-          ? 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros. El agua y las calles quedan libres.'
-          : 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros.');
+        ? 'Estás viendo riesgo por tramos y horario.'
+        : (marcas == null
+              ? null
+              : marcas.agrupados
+              ? 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros. El achurado rojo marca cuadras donde más del 70% de los siniestros tienen fallecidos.'
+              : 'Cada cuadra está pintada hasta las calles. Rosa es Alto, beige es Medio y verde claro no tiene siniestros. El achurado rojo marca cuadras donde más del 70% de los siniestros tienen fallecidos.');
     return Material(
-      elevation: 3,
-      borderRadius: BorderRadius.circular(16),
-      color: scheme.surface,
+      elevation: 8,
+      shadowColor: const Color(0x330E6B57),
+      borderRadius: BorderRadius.circular(22),
+      color: Colors.white,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                if ((_modoIndice && _cargandoIndice) || (!_modoIndice && _cargandoMarcas))
-                  const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                else
-                  Icon(Icons.place, size: 18, color: scheme.primary),
-                const SizedBox(width: 8),
-                Expanded(child: Text(texto)),
-              ],
+            AsaPanel(
+              abierto: _panelInferiorAbierto,
+              onAlternar: _alternarPanelInferior,
             ),
-            if (ayuda != null) ...[
-              const SizedBox(height: 4),
-              Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
-            ],
-            if (!_modoIndice) ...[
-              const SizedBox(height: 6),
-              const Wrap(
-                spacing: 8,
-                runSpacing: 6,
+            if (!_panelInferiorAbierto)
+              Text(
+                texto,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: colorSigisOscuro,
+                ),
+              )
+            else ...[
+              Row(
                 children: [
-                  _MuestraZona(color: Color(0xFFE7B2A6), texto: 'Alto · con fallecidos'),
-                  _MuestraZona(color: Color(0xFFE7D3A4), texto: 'Medio · solo lesionados'),
-                  _MuestraZona(color: Color(0xFFD7E7DE), texto: 'Sin siniestros'),
+                  if ((_modoIndice && _cargandoIndice) ||
+                      (!_modoIndice && _cargandoMarcas))
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  else
+                    Icon(Icons.place, size: 18, color: scheme.primary),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(texto)),
                 ],
               ),
-            ],
-            if (_modoIndice && resumenIndice != null) ...[
-              const SizedBox(height: 6),
+              if (ayuda != null) ...[
+                const SizedBox(height: 4),
+                Text(ayuda, style: Theme.of(context).textTheme.bodySmall),
+              ],
+              if (!_modoIndice) ...[
+                const SizedBox(height: 6),
+                const Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    _MuestraZona(
+                      color: Color(0xFFE7B2A6),
+                      texto: 'Alto · con fallecidos',
+                    ),
+                    _MuestraZona(
+                      color: Color(0xFFE7B2A6),
+                      achurado: true,
+                      texto: 'Más del 70% con fallecidos',
+                    ),
+                    _MuestraZona(
+                      color: Color(0xFFE7D3A4),
+                      texto: 'Medio · solo lesionados',
+                    ),
+                    _MuestraZona(
+                      color: Color(0xFFD7E7DE),
+                      texto: 'Sin siniestros',
+                    ),
+                  ],
+                ),
+              ],
+              if (_modoIndice && resumenIndice != null) ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Chip(
+                      label: Text(
+                        'Prom ${(resumenIndice.promedio * 100).toStringAsFixed(1)}',
+                      ),
+                    ),
+                    Chip(
+                      label: Text(
+                        'Max ${(resumenIndice.maximo * 100).toStringAsFixed(1)}',
+                      ),
+                    ),
+                    Chip(
+                      label: Text('Muy alto ${_miles(resumenIndice.muyAlto)}'),
+                    ),
+                    Chip(label: Text('Alto ${_miles(resumenIndice.alto)}')),
+                  ],
+                ),
+              ],
+              if (_modoIndice && _errorResumenIndice != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _errorResumenIndice!,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              if (!_modoIndice) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF2F7F5),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFD8E5DF)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.info_outline, size: 16, color: colorSigis),
+                          SizedBox(width: 6),
+                          Text(
+                            'Panel de zona',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (_cargandoResumenZona)
+                        const Row(
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Consultando información de la zona...',
+                              ),
+                            ),
+                          ],
+                        )
+                      else if (_errorResumenZona != null)
+                        Text(
+                          _errorResumenZona!,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        )
+                      else if (resumenZona == null)
+                        Text(
+                          'Toca un recuadro para ver un resumen claro: frecuencia, tipo predominante, causa principal y horarios de mayor riesgo.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        )
+                      else
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (_seleccionTitulo != null)
+                              Text(
+                                'Zona seleccionada: ${_seleccionTitulo!}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Frecuencia: ${_miles(resumenZona.frecuencia)} siniestros cercanos',
+                            ),
+                            Text(
+                              'Tipo predominante: ${resumenZona.tipoPredominante}',
+                            ),
+                            Text(
+                              'Causa principal: ${resumenZona.causaPrincipal}',
+                            ),
+                            Text(
+                              resumenZona.horariosMayorRiesgo.isEmpty
+                                  ? 'Horarios de mayor riesgo: sin datos disponibles.'
+                                  : 'Horarios de mayor riesgo: ${resumenZona.horariosMayorRiesgo.join(', ')}',
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              ] else if (_seleccionTitulo != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _seleccionTitulo!,
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                if (_seleccionDetalle != null && _seleccionDetalle!.isNotEmpty)
+                  Text(_seleccionDetalle!),
+              ],
+              const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  Chip(label: Text('Prom ${(resumenIndice.promedio * 100).toStringAsFixed(1)}')),
-                  Chip(label: Text('Max ${(resumenIndice.maximo * 100).toStringAsFixed(1)}')),
-                  Chip(label: Text('Muy alto ${_miles(resumenIndice.muyAlto)}')),
-                  Chip(label: Text('Alto ${_miles(resumenIndice.alto)}')),
+                  FilterChip(
+                    label: Text(
+                      _modoIndice ? 'Modo indice' : 'Modo siniestros',
+                    ),
+                    selected: _modoIndice,
+                    onSelected: (activo) {
+                      setState(() {
+                        _modoIndice = activo;
+                      });
+                      if (activo) {
+                        _cargarIndice();
+                        _cargarResumenIndice();
+                      } else {
+                        _olvidarVista();
+                        _cargarSiniestros();
+                      }
+                    },
+                  ),
+                  if (_modoIndice)
+                    ChoiceChip(
+                      label: Text(
+                        _tipoDiaIndice == 'laboral' ? 'Laboral' : 'Fin semana',
+                      ),
+                      selected: true,
+                      onSelected: (_) {
+                        setState(() {
+                          _tipoDiaIndice = _tipoDiaIndice == 'laboral'
+                              ? 'fin_semana'
+                              : 'laboral';
+                        });
+                        _cargarIndice();
+                        _cargarResumenIndice();
+                      },
+                    ),
+                  if (_modoIndice)
+                    PopupMenuButton<String>(
+                      initialValue: _franjaIndice,
+                      onSelected: (valor) {
+                        setState(() {
+                          _franjaIndice = valor;
+                        });
+                        _cargarIndice();
+                        _cargarResumenIndice();
+                      },
+                      itemBuilder: (context) => const [
+                        PopupMenuItem(
+                          value: '06_11',
+                          child: Text('Franja 06_11 (manana)'),
+                        ),
+                        PopupMenuItem(
+                          value: '12_17',
+                          child: Text('Franja 12_17 (tarde)'),
+                        ),
+                        PopupMenuItem(
+                          value: '18_21',
+                          child: Text('Franja 18_21 (noche)'),
+                        ),
+                        PopupMenuItem(
+                          value: '22_05',
+                          child: Text('Franja 22_05 (madrugada)'),
+                        ),
+                      ],
+                      child: Chip(label: Text('Franja $_franjaIndice')),
+                    ),
+                  OutlinedButton(
+                    onPressed: () => _volar(0, 15, 1.1),
+                    child: const Text('Mapa mundi'),
+                  ),
+                  FilledButton(
+                    onPressed: () => _volar(-70.67, -33.45, 10.2),
+                    child: Text(_modoIndice ? 'Ver RM' : 'Ver siniestros'),
+                  ),
                 ],
               ),
             ],
-            if (_modoIndice && _errorResumenIndice != null) ...[
-              const SizedBox(height: 4),
-              Text(_errorResumenIndice!, style: Theme.of(context).textTheme.bodySmall),
-            ],
-            if (!_modoIndice) ...[
-              const SizedBox(height: 8),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF2F7F5),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFD8E5DF)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Row(
-                      children: [
-                        Icon(Icons.info_outline, size: 16, color: colorSigis),
-                        SizedBox(width: 6),
-                        Text(
-                          'Panel de zona',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    if (_cargandoResumenZona)
-                      const Row(
-                        children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          SizedBox(width: 8),
-                          Expanded(child: Text('Consultando información de la zona...')),
-                        ],
-                      )
-                    else if (_errorResumenZona != null)
-                      Text(
-                        _errorResumenZona!,
-                        style: Theme.of(context).textTheme.bodySmall,
-                      )
-                    else if (resumenZona == null)
-                      Text(
-                        'Toca un recuadro para ver un resumen claro: frecuencia, tipo predominante, causa principal y horarios de mayor riesgo.',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      )
-                    else
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (_seleccionTitulo != null)
-                            Text(
-                              'Zona seleccionada: ${_seleccionTitulo!}',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          const SizedBox(height: 4),
-                          Text('Frecuencia: ${_miles(resumenZona.frecuencia)} siniestros cercanos'),
-                          Text('Tipo predominante: ${resumenZona.tipoPredominante}'),
-                          Text('Causa principal: ${resumenZona.causaPrincipal}'),
-                          Text(
-                            resumenZona.horariosMayorRiesgo.isEmpty
-                                ? 'Horarios de mayor riesgo: sin datos disponibles.'
-                                : 'Horarios de mayor riesgo: ${resumenZona.horariosMayorRiesgo.join(', ')}',
-                          ),
-                        ],
-                      ),
-                  ],
-                ),
-              ),
-            ] else if (_seleccionTitulo != null) ...[
-              const SizedBox(height: 8),
-              Text(_seleccionTitulo!, style: Theme.of(context).textTheme.titleSmall),
-              if (_seleccionDetalle != null && _seleccionDetalle!.isNotEmpty)
-                Text(_seleccionDetalle!),
-            ],
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                FilterChip(
-                  label: Text(_modoIndice ? 'Modo indice' : 'Modo siniestros'),
-                  selected: _modoIndice,
-                  onSelected: (activo) {
-                    setState(() {
-                      _modoIndice = activo;
-                    });
-                    if (activo) {
-                      _cargarIndice();
-                      _cargarResumenIndice();
-                    } else {
-                      _cargarSiniestros();
-                    }
-                  },
-                ),
-                if (_modoIndice)
-                  ChoiceChip(
-                    label: Text(_tipoDiaIndice == 'laboral' ? 'Laboral' : 'Fin semana'),
-                    selected: true,
-                    onSelected: (_) {
-                      setState(() {
-                        _tipoDiaIndice = _tipoDiaIndice == 'laboral' ? 'fin_semana' : 'laboral';
-                      });
-                      _cargarIndice();
-                      _cargarResumenIndice();
-                    },
-                  ),
-                if (_modoIndice)
-                  PopupMenuButton<String>(
-                    initialValue: _franjaIndice,
-                    onSelected: (valor) {
-                      setState(() {
-                        _franjaIndice = valor;
-                      });
-                      _cargarIndice();
-                      _cargarResumenIndice();
-                    },
-                    itemBuilder: (context) => const [
-                      PopupMenuItem(value: '06_11', child: Text('Franja 06_11 (manana)')),
-                      PopupMenuItem(value: '12_17', child: Text('Franja 12_17 (tarde)')),
-                      PopupMenuItem(value: '18_21', child: Text('Franja 18_21 (noche)')),
-                      PopupMenuItem(value: '22_05', child: Text('Franja 22_05 (madrugada)')),
-                    ],
-                    child: Chip(label: Text('Franja $_franjaIndice')),
-                  ),
-                OutlinedButton(
-                  onPressed: () => _volar(0, 15, 1.1),
-                  child: const Text('Mapa mundi'),
-                ),
-                FilledButton(
-                  onPressed: () => _volar(-70.67, -33.45, 10.2),
-                  child: Text(_modoIndice ? 'Ver RM' : 'Ver siniestros'),
-                ),
-              ],
-            ),
           ],
         ),
       ),
@@ -2080,7 +2754,8 @@ double _rumbo(double lng1, double lat1, double lng2, double lat2) {
   final dlng = (lng2 - lng1) * math.pi / 180;
   final y = math.sin(dlng) * math.cos(phi2);
   final x =
-      math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlng);
+      math.cos(phi1) * math.sin(phi2) -
+      math.sin(phi1) * math.cos(phi2) * math.cos(dlng);
   var grados = math.atan2(y, x) * 180 / math.pi;
   grados = (grados + 360) % 360;
   return grados;
@@ -2138,7 +2813,10 @@ class _EstadoConexion extends StatelessWidget {
         : ok
         ? 'API, PostgreSQL y PostGIS responden'
         : 'La cadena se corta en ${salud!.paso}';
-    final detalle = errorRed ?? salud?.detalle ?? 'Tocá probar para consultar la base mapa.';
+    final detalle =
+        errorRed ??
+        salud?.detalle ??
+        'Tocá probar para consultar la base mapa.';
 
     return Card(
       child: Padding(
@@ -2154,7 +2832,10 @@ class _EstadoConexion extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(titulo, style: Theme.of(context).textTheme.titleMedium),
+                  child: Text(
+                    titulo,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
                 ),
                 TextButton(
                   onPressed: cargando ? null : onProbar,
@@ -2172,7 +2853,8 @@ class _EstadoConexion extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  if (salud!.base != null) _Dato(etiqueta: 'Base', valor: salud!.base!),
+                  if (salud!.base != null)
+                    _Dato(etiqueta: 'Base', valor: salud!.base!),
                   if (salud!.usuario != null)
                     _Dato(etiqueta: 'Usuario', valor: salud!.usuario!),
                   if (salud!.postgis != null)
@@ -2211,10 +2893,15 @@ class _Dato extends StatelessWidget {
 }
 
 class _MuestraZona extends StatelessWidget {
-  const _MuestraZona({required this.color, required this.texto});
+  const _MuestraZona({
+    required this.color,
+    required this.texto,
+    this.achurado = false,
+  });
 
   final Color color;
   final String texto;
+  final bool achurado;
 
   @override
   Widget build(BuildContext context) {
@@ -2228,13 +2915,9 @@ class _MuestraZona extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 18,
-            height: 12,
-            decoration: BoxDecoration(
-              color: color,
-              borderRadius: BorderRadius.circular(2),
-            ),
+          CustomPaint(
+            size: const Size(18, 12),
+            painter: _MuestraPintor(color: color, achurado: achurado),
           ),
           const SizedBox(width: 6),
           Text(texto, style: const TextStyle(fontSize: 12)),
@@ -2242,6 +2925,59 @@ class _MuestraZona extends StatelessWidget {
       ),
     );
   }
+}
+
+class _MuestraPintor extends CustomPainter {
+  const _MuestraPintor({required this.color, required this.achurado});
+
+  final Color color;
+  final bool achurado;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    canvas.drawRect(rect, Paint()..color = color);
+    if (!achurado) {
+      return;
+    }
+    canvas.save();
+    canvas.clipRect(rect);
+    final raya = Paint()
+      ..color = const Color(0xFFC41E1A)
+      ..strokeWidth = 1.2;
+    for (var x = -size.height; x < size.width + size.height; x += 4) {
+      canvas.drawLine(Offset(x, size.height), Offset(x + size.height, 0), raya);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _MuestraPintor oldDelegate) {
+    return oldDelegate.color != color || oldDelegate.achurado != achurado;
+  }
+}
+
+Uint8List _achuradoRojo() {
+  const lado = 64;
+  final px = Uint8List(lado * lado * 4);
+  const rojo = 196;
+  const verde = 30;
+  const azul = 26;
+  const alfa = 235;
+  for (var y = 0; y < lado; y++) {
+    for (var x = 0; x < lado; x++) {
+      final enLinea = ((x - y) % 32 + 32) % 32 < 4;
+      if (!enLinea) {
+        continue;
+      }
+      final i = (y * lado + x) * 4;
+      px[i] = (rojo * alfa) ~/ 255;
+      px[i + 1] = (verde * alfa) ~/ 255;
+      px[i + 2] = (azul * alfa) ~/ 255;
+      px[i + 3] = alfa;
+    }
+  }
+  return px;
 }
 
 class _Aviso extends StatelessWidget {
@@ -2260,9 +2996,17 @@ class _Aviso extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.map_outlined, size: 40, color: Theme.of(context).colorScheme.primary),
+              Icon(
+                Icons.map_outlined,
+                size: 40,
+                color: Theme.of(context).colorScheme.primary,
+              ),
               const SizedBox(height: 12),
-              Text(titulo, style: Theme.of(context).textTheme.titleMedium, textAlign: TextAlign.center),
+              Text(
+                titulo,
+                style: Theme.of(context).textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
               const SizedBox(height: 8),
               Text(texto, textAlign: TextAlign.center),
             ],

@@ -371,6 +371,18 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
     }
 
 
+def _opcion_red(origen_lng: float, origen_lat: float, destino_lng: float, destino_lat: float) -> dict:
+    from .red import RedError, envolver_opcion, obtener_red, planificar_puntos
+
+    try:
+        plan = planificar_puntos(obtener_red(), origen_lat, origen_lng, destino_lat, destino_lng)
+    except RedError as exc:
+        return {"ok": False, "paso": "red", "detalle": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "paso": "red", "detalle": f"No pude armar el recorrido RED. {exc}"}
+    return envolver_opcion(plan)
+
+
 def calcular_opciones(
     *,
     origen_lng: float,
@@ -386,8 +398,10 @@ def calcular_opciones(
     from psycopg.rows import dict_row
 
     perfil = (perfil or "auto").strip().lower()
+    if perfil in {"red", "bus", "metro"}:
+        return _opcion_red(origen_lng, origen_lat, destino_lng, destino_lat)
     if perfil not in {"auto", "pie"}:
-        return {"ok": False, "paso": "filtro", "detalle": "Perfil inválido. Usá auto o pie."}
+        return {"ok": False, "paso": "filtro", "detalle": "Perfil inválido. Usá auto, pie o red."}
     for valor, nombre in (
         (origen_lng, "origen"),
         (destino_lng, "destino"),

@@ -5,10 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:sigis/rutas.dart';
 
 const colorSigis = Color(0xFF0E6B57);
+const colorSigisOscuro = Color(0xFF0B5346);
+const colorMenta = Color(0xFFE7F5F0);
+const colorBorde = Color(0xFFB7DDD2);
 const colorBajo = Color(0xFF1B7F4E);
 const colorMedio = Color(0xFFE39B2B);
 const colorAlto = Color(0xFFD4533E);
-const colorPapel = Color(0xFFF7F5F0);
+const colorPapel = Color(0xFFF4F7F4);
 
 class PasoNav {
   const PasoNav({
@@ -94,7 +97,10 @@ List<OpcionRuta> opcionesDesdeJson(Object? cuerpo) {
           continue;
         }
         tramos.add(
-          TramoColor(nivel: tramo['nivel']?.toString() ?? 'bajo', coordenadas: coords),
+          TramoColor(
+            nivel: tramo['nivel']?.toString() ?? 'bajo',
+            coordenadas: coords,
+          ),
         );
       }
     }
@@ -159,18 +165,12 @@ String geojsonDeOpciones(
     final fin = elegida.tramos.last.coordenadas.last;
     features.add({
       'type': 'Feature',
-      'geometry': {
-        'type': 'Point',
-        'coordinates': inicio,
-      },
+      'geometry': {'type': 'Point', 'coordinates': inicio},
       'properties': {'rol': 'origen', 'seleccionada': 1, 'nivel': 'bajo'},
     });
     features.add({
       'type': 'Feature',
-      'geometry': {
-        'type': 'Point',
-        'coordinates': fin,
-      },
+      'geometry': {'type': 'Point', 'coordinates': fin},
       'properties': {'rol': 'destino', 'seleccionada': 1, 'nivel': 'bajo'},
     });
   }
@@ -183,7 +183,8 @@ double distanciaMetros(double lng1, double lat1, double lng2, double lat2) {
   final latB = lat2 * math.pi / 180;
   final dLat = (lat2 - lat1) * math.pi / 180;
   final dLng = (lng2 - lng1) * math.pi / 180;
-  final h = math.pow(math.sin(dLat / 2), 2) +
+  final h =
+      math.pow(math.sin(dLat / 2), 2) +
       math.cos(latA) * math.cos(latB) * math.pow(math.sin(dLng / 2), 2);
   return 2 * radio * math.asin(math.min(1, math.sqrt(h.toDouble())));
 }
@@ -192,29 +193,48 @@ class BarraBusqueda extends StatelessWidget {
   const BarraBusqueda({
     super.key,
     required this.controlador,
+    required this.controladorOrigen,
     required this.perfil,
     required this.sugerencias,
     required this.onCambio,
     required this.onPerfil,
     required this.onLimpiar,
     required this.onElegir,
-    this.origen,
+    this.onCambioOrigen,
+    this.onLimpiarOrigen,
+    this.onElegirOrigen,
+    this.onEnviarOrigen,
+    this.onFocoOrigen,
+    this.onFocoDestino,
+    this.editandoOrigen = false,
+    this.origenEsUbicacion = true,
   });
 
   final TextEditingController controlador;
+  final TextEditingController controladorOrigen;
   final String perfil;
-  final String? origen;
   final List<Lugar> sugerencias;
   final ValueChanged<String> onCambio;
+  final ValueChanged<String>? onCambioOrigen;
   final ValueChanged<String> onPerfil;
   final VoidCallback onLimpiar;
+  final VoidCallback? onLimpiarOrigen;
   final ValueChanged<Lugar> onElegir;
+  final ValueChanged<Lugar>? onElegirOrigen;
+  final ValueChanged<String>? onEnviarOrigen;
+  final VoidCallback? onFocoOrigen;
+  final VoidCallback? onFocoDestino;
+  final bool editandoOrigen;
+  final bool origenEsUbicacion;
 
   @override
   Widget build(BuildContext context) {
+    final limpiarOrigen =
+        !origenEsUbicacion && controladorOrigen.text.isNotEmpty;
     return Material(
-      elevation: 2,
-      borderRadius: BorderRadius.circular(22),
+      elevation: 8,
+      shadowColor: const Color(0x330E6B57),
+      borderRadius: BorderRadius.circular(24),
       color: Colors.white,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -225,63 +245,215 @@ class BarraBusqueda extends StatelessWidget {
               children: [
                 const _Marca(),
                 const Spacer(),
-                _Perfil(
-                  activo: perfil,
-                  onElegir: onPerfil,
-                ),
+                _Perfil(activo: perfil, onElegir: onPerfil),
               ],
             ),
             const SizedBox(height: 10),
-            TextField(
-              controller: controlador,
-              onChanged: onCambio,
-              textInputAction: TextInputAction.search,
-              decoration: InputDecoration(
-                hintText: '¿A dónde vas?',
-                prefixIcon: const Icon(Icons.search, color: colorSigis),
-                suffixIcon: controlador.text.isEmpty
-                    ? null
-                    : IconButton(
-                        onPressed: onLimpiar,
-                        icon: const Icon(Icons.close),
-                      ),
-                filled: true,
-                fillColor: colorPapel,
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  borderSide: BorderSide.none,
-                ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: colorPapel,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: colorBorde),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 12),
+                    child: _ConectorPartida(),
+                  ),
+                  Expanded(
+                    child: Column(
+                      children: [
+                        TextField(
+                          controller: controladorOrigen,
+                          onChanged: onCambioOrigen,
+                          onTap: () {
+                            onFocoOrigen?.call();
+                            if (origenEsUbicacion &&
+                                controladorOrigen.text.isNotEmpty) {
+                              Future.microtask(() {
+                                controladorOrigen.selection = TextSelection(
+                                  baseOffset: 0,
+                                  extentOffset: controladorOrigen.text.length,
+                                );
+                              });
+                            }
+                          },
+                          onSubmitted: onEnviarOrigen,
+                          textInputAction: TextInputAction.search,
+                          decoration: _decoracionCampo(
+                            hint: 'Tu ubicación',
+                            suffix: limpiarOrigen
+                                ? IconButton(
+                                    tooltip: 'Volver a tu ubicación',
+                                    onPressed: onLimpiarOrigen,
+                                    icon: const Icon(
+                                      Icons.close,
+                                      color: colorSigis,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                        ),
+                        const Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: colorBorde,
+                        ),
+                        TextField(
+                          controller: controlador,
+                          onChanged: onCambio,
+                          onTap: onFocoDestino,
+                          textInputAction: TextInputAction.search,
+                          decoration: _decoracionCampo(
+                            hint: '¿A dónde vas?',
+                            suffix: controlador.text.isEmpty
+                                ? const Icon(Icons.search, color: colorSigis)
+                                : IconButton(
+                                    tooltip: 'Borrar destino',
+                                    onPressed: onLimpiar,
+                                    icon: const Icon(
+                                      Icons.close,
+                                      color: colorSigis,
+                                    ),
+                                  ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
-            if (origen != null) ...[
-              const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  origen!,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ),
-            ],
             if (sugerencias.isNotEmpty) ...[
               const SizedBox(height: 6),
-              for (final lugar in sugerencias.take(5))
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.place_outlined, color: colorSigis),
-                  title: Text(lugar.nombre),
-                  subtitle: Text(
-                    lugar.detalle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: () => onElegir(lugar),
-                ),
+              _ListaSugerencias(
+                sugerencias: sugerencias,
+                onElegir: (lugar) {
+                  if (editandoOrigen) {
+                    onElegirOrigen?.call(lugar);
+                  } else {
+                    onElegir(lugar);
+                  }
+                },
+              ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ListaSugerencias extends StatefulWidget {
+  const _ListaSugerencias({required this.sugerencias, required this.onElegir});
+
+  final List<Lugar> sugerencias;
+  final ValueChanged<Lugar> onElegir;
+
+  @override
+  State<_ListaSugerencias> createState() => _ListaSugerenciasState();
+}
+
+class _ListaSugerenciasState extends State<_ListaSugerencias> {
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 196),
+      child: Scrollbar(
+        controller: _scroll,
+        thumbVisibility: true,
+        child: ListView.separated(
+          controller: _scroll,
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(right: 10),
+          itemCount: widget.sugerencias.length,
+          separatorBuilder: (_, _) =>
+              const Divider(height: 1, color: colorBorde),
+          itemBuilder: (context, indice) {
+            final lugar = widget.sugerencias[indice];
+            return ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: const CircleAvatar(
+                radius: 14,
+                backgroundColor: colorMenta,
+                child: Icon(Icons.place, color: colorSigis, size: 16),
+              ),
+              title: Text(
+                lugar.nombre,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                lugar.detalle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onTap: () => widget.onElegir(lugar),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+InputDecoration _decoracionCampo({required String hint, Widget? suffix}) {
+  return InputDecoration(
+    hintText: hint,
+    suffixIcon: suffix,
+    border: InputBorder.none,
+    isDense: true,
+    contentPadding: const EdgeInsets.fromLTRB(0, 12, 4, 12),
+  );
+}
+
+class _ConectorPartida extends StatelessWidget {
+  const _ConectorPartida();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _PuntoPartida(relleno: true),
+        SizedBox(
+          width: 2,
+          height: 36,
+          child: ColoredBox(color: Color(0xFFD5D0C8)),
+        ),
+        _PuntoPartida(relleno: false),
+      ],
+    );
+  }
+}
+
+class _PuntoPartida extends StatelessWidget {
+  const _PuntoPartida({required this.relleno});
+
+  final bool relleno;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 10,
+      height: 10,
+      decoration: BoxDecoration(
+        color: relleno ? colorSigis : Colors.white,
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: relleno ? colorSigis : const Color(0xFF163A3A),
+          width: 2,
         ),
       ),
     );
@@ -352,6 +524,8 @@ class HojaRuta extends StatelessWidget {
     required this.onSalir,
     this.error,
     this.llegada,
+    this.abierto = true,
+    this.onAlternar,
   });
 
   final List<OpcionRuta> opciones;
@@ -360,6 +534,8 @@ class HojaRuta extends StatelessWidget {
   final bool cargando;
   final String? error;
   final String? llegada;
+  final bool abierto;
+  final VoidCallback? onAlternar;
   final ValueChanged<int> onElegir;
   final VoidCallback onIniciar;
   final VoidCallback onSalir;
@@ -370,14 +546,41 @@ class HojaRuta extends StatelessWidget {
         ? null
         : opciones[seleccion.clamp(0, opciones.length - 1)];
     return Material(
-      elevation: 8,
+      elevation: 12,
+      shadowColor: const Color(0x330E6B57),
       borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
       color: Colors.white,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-        child: navegando && elegida != null
-            ? _enCurso(context, elegida)
-            : _eleccion(context, elegida),
+        padding: EdgeInsets.fromLTRB(16, 6, 16, abierto ? 16 : 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            AsaPanel(abierto: abierto, onAlternar: onAlternar),
+            if (!abierto)
+              _resumenCerrado(elegida)
+            else if (navegando && elegida != null)
+              _enCurso(context, elegida)
+            else
+              _eleccion(context, elegida),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _resumenCerrado(OpcionRuta? elegida) {
+    final titulo = navegando ? 'En ruta' : 'Elige cómo llegar';
+    final detalle = elegida == null
+        ? (error ?? (cargando ? 'Calculando rutas…' : 'Sin ruta'))
+        : '${elegida.etiqueta} · ${textoDuracion(elegida.duracionSegundos)}';
+    return Text(
+      '$titulo · $detalle',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(
+        fontWeight: FontWeight.w700,
+        color: colorSigisOscuro,
       ),
     );
   }
@@ -389,11 +592,17 @@ class HojaRuta extends StatelessWidget {
       children: [
         const Text(
           'Elige cómo llegar',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          style: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w800,
+            color: colorSigisOscuro,
+          ),
         ),
         const SizedBox(height: 8),
-        const LeyendaRiesgo(),
-        const SizedBox(height: 10),
+        if (elegida?.rol != 'red') ...[
+          const LeyendaRiesgo(),
+          const SizedBox(height: 10),
+        ],
         if (cargando)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 18),
@@ -420,17 +629,15 @@ class HojaRuta extends StatelessWidget {
           ),
         if (!cargando && error == null && elegida != null) ...[
           const SizedBox(height: 8),
-          Text(
-            elegida.detalle,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Calculado con el índice dinámico. El riesgo puede cambiar; ninguna ruta lo elimina.',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: const Color(0xFF6B675F),
+          Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
+          if (elegida.rol != 'red') ...[
+            const SizedBox(height: 4),
+            Text(
+              'Calculado con el índice dinámico. El riesgo puede cambiar; ninguna ruta lo elimina.',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: const Color(0xFF6B675F)),
             ),
-          ),
+          ],
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
@@ -444,7 +651,9 @@ class HojaRuta extends StatelessWidget {
               ),
               onPressed: onIniciar,
               icon: const Icon(Icons.navigation),
-              label: Text('Iniciar ruta · ${textoDuracion(elegida.duracionSegundos)}'),
+              label: Text(
+                'Iniciar ruta · ${textoDuracion(elegida.duracionSegundos)}',
+              ),
             ),
           ),
         ],
@@ -467,7 +676,10 @@ class HojaRuta extends StatelessWidget {
             Text(textoDistancia(elegida.distanciaMetros)),
             const Spacer(),
             if (llegada != null)
-              Text('$llegada llegada', style: Theme.of(context).textTheme.bodySmall),
+              Text(
+                '$llegada llegada',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
           ],
         ),
         const SizedBox(height: 4),
@@ -526,7 +738,7 @@ class _TarjetaOpcion extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: activa ? const Color(0xFFF3FAF7) : Colors.white,
+      color: activa ? colorMenta : Colors.white,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(
@@ -558,7 +770,9 @@ class _TarjetaOpcion extends StatelessWidget {
                       ),
                     ),
                     Icon(
-                      activa ? Icons.radio_button_checked : Icons.radio_button_off,
+                      activa
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_off,
                       size: 18,
                       color: activa ? colorSigis : const Color(0xFFB0AAA2),
                     ),
@@ -567,7 +781,10 @@ class _TarjetaOpcion extends StatelessWidget {
                 const Spacer(),
                 Text(
                   textoDuracion(opcion.duracionSegundos),
-                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
                 Text(textoDistancia(opcion.distanciaMetros)),
                 Text(
@@ -608,6 +825,48 @@ class _PuntoLeyenda extends StatelessWidget {
   }
 }
 
+class AsaPanel extends StatelessWidget {
+  const AsaPanel({super.key, required this.abierto, this.onAlternar});
+
+  final bool abierto;
+  final VoidCallback? onAlternar;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onAlternar,
+      borderRadius: BorderRadius.circular(12),
+      child: SizedBox(
+        height: 28,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(
+              width: 42,
+              height: 4,
+              decoration: BoxDecoration(
+                color: colorBorde,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Icon(Icons.route, size: 16, color: colorSigis),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: Icon(
+                abierto ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up,
+                color: colorSigis,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _Marca extends StatelessWidget {
   const _Marca();
 
@@ -615,16 +874,37 @@ class _Marca extends StatelessWidget {
   Widget build(BuildContext context) {
     return const Row(
       children: [
-        CircleAvatar(
-          radius: 14,
-          backgroundColor: colorSigis,
-          child: Icon(Icons.route, color: Colors.white, size: 16),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: colorSigis,
+            borderRadius: BorderRadius.all(Radius.circular(8)),
+          ),
+          child: SizedBox(
+            width: 28,
+            height: 28,
+            child: Icon(Icons.route, color: Colors.white, size: 16),
+          ),
         ),
         SizedBox(width: 8),
-        Text('SIGIS', style: TextStyle(fontWeight: FontWeight.w800)),
+        Text(
+          'SIGIS',
+          style: TextStyle(
+            color: colorSigisOscuro,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.4,
+          ),
+        ),
       ],
     );
   }
+}
+
+class _ModoViaje {
+  const _ModoViaje(this.id, this.icono, this.etiqueta);
+
+  final String id;
+  final IconData icono;
+  final String etiqueta;
 }
 
 class _Perfil extends StatelessWidget {
@@ -633,59 +913,76 @@ class _Perfil extends StatelessWidget {
   final String activo;
   final ValueChanged<String> onElegir;
 
+  static const _modos = [
+    _ModoViaje('pie', Icons.directions_walk, 'A pie'),
+    _ModoViaje('auto', Icons.directions_car, 'En auto'),
+    _ModoViaje('red', Icons.directions_subway, 'Autobús'),
+  ];
+
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: colorPapel,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        children: [
-          _ChipPerfil(
-            texto: 'A pie',
-            activo: activo == 'pie',
-            onTap: () => onElegir('pie'),
-          ),
-          _ChipPerfil(
-            texto: 'En auto',
-            activo: activo == 'auto',
-            onTap: () => onElegir('auto'),
-          ),
-        ],
-      ),
+    final actual = _modos.firstWhere(
+      (modo) => modo.id == activo,
+      orElse: () => _modos[1],
     );
-  }
-}
-
-class _ChipPerfil extends StatelessWidget {
-  const _ChipPerfil({
-    required this.texto,
-    required this.activo,
-    required this.onTap,
-  });
-
-  final String texto;
-  final bool activo;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
+    return PopupMenuButton<String>(
+      tooltip: 'Cómo vas',
+      onSelected: onElegir,
+      color: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      itemBuilder: (context) {
+        return [
+          for (final modo in _modos)
+            PopupMenuItem(
+              value: modo.id,
+              child: Row(
+                children: [
+                  Icon(
+                    modo.icono,
+                    size: 18,
+                    color: modo.id == activo
+                        ? colorSigis
+                        : const Color(0xFF5C5852),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    modo.etiqueta,
+                    style: TextStyle(
+                      color: modo.id == activo
+                          ? colorSigis
+                          : const Color(0xFF1C1A17),
+                      fontWeight: modo.id == activo
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ];
+      },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: activo ? Colors.white : Colors.transparent,
-          borderRadius: BorderRadius.circular(16),
+          color: colorMenta,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: colorBorde),
         ),
-        child: Text(
-          texto,
-          style: TextStyle(
-            fontWeight: activo ? FontWeight.w700 : FontWeight.w500,
-            color: activo ? colorSigis : const Color(0xFF5C5852),
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(actual.icono, size: 18, color: colorSigis),
+            const SizedBox(width: 6),
+            Text(
+              actual.etiqueta,
+              style: const TextStyle(
+                color: colorSigisOscuro,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+            const Icon(Icons.keyboard_arrow_down, size: 18, color: colorSigis),
+          ],
         ),
       ),
     );
