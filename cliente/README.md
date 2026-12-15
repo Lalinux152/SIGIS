@@ -16,3 +16,5 @@ flutter run -d chrome \
 El servidor tiene que estar corriendo antes. Cómo levantarlo está en `../servidor/README.md` y la instalación completa en `../instal.md`.
 
 En un emulador Android la API del host es `http://10.0.2.2:8000`.
+
+Con la alerta prendida, la app mide la velocidad una vez por minuto con el GPS y, solo dentro de la Región Metropolitana, compara contra el límite de la calle. Si lo superás conduciendo, muestra un aviso en la pantalla y una notificación del sistema. El límite sale de la base (`GET /velocidad/limite`), no del SDK de Mapbox.

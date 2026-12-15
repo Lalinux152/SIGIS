@@ -14,6 +14,7 @@ from psycopg.rows import dict_row
 
 from .red import RedError, obtener_red, planificar_puntos, precargar
 from .rutas_riesgo import calcular_opciones
+from .velocidad import RADIO_CALLE_M, elegir_calle, normalizar_rumbo
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -409,6 +410,128 @@ def rutas_opciones(
         conninfo=conninfo(),
         token=os.getenv("ACCESSTOKEN") or os.getenv("MAPBOX_TOKEN") or "",
     )
+
+
+@app.get("/velocidad/limite")
+def velocidad_limite(
+    lng: float = Query(..., ge=-180, le=180),
+    lat: float = Query(..., ge=-90, le=90),
+    rumbo: float | None = Query(default=None),
+) -> dict:
+    """Límite de la calle más cercana. Solo responde dentro de la Región Metropolitana."""
+    try:
+        conn = psycopg.connect(conninfo())
+    except Exception as exc:
+        return _paso("postgres", _detalle_postgres(exc))
+
+    punto = (lng, lat)
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("SET statement_timeout = '8s'")
+            try:
+                cur.execute(
+                    """
+                    SELECT ST_Covers(
+                             geom,
+                             ST_SetSRID(ST_MakePoint(%s, %s), 4326)
+                           ) AS dentro
+                    FROM limite_region_metropolitana
+                    """,
+                    punto,
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Faltan los límites de velocidad de la RM. "
+                    "Ejecutá servidor/scripts/cargar_limites_velocidad_rm.py.",
+                )
+            region = cur.fetchone()
+            if region is None or not region["dentro"]:
+                return {
+                    "ok": True,
+                    "en_rm": False,
+                    "limite_kmh": None,
+                    "fuente": None,
+                    "calle": None,
+                    "distancia_m": None,
+                    "detalle": "Fuera de la Región Metropolitana. La alerta no aplica.",
+                }
+
+            try:
+                cur.execute(
+                    """
+                    WITH punto AS (
+                      SELECT ST_SetSRID(ST_MakePoint(%s, %s), 4326) AS geom
+                    )
+                    SELECT
+                      c.tramo_id,
+                      c.nombre,
+                      c.highway,
+                      c.oneway,
+                      c.limite_kmh,
+                      c.fuente,
+                      ST_Distance(c.geom::geography, p.geom::geography)::float8 AS distancia_m,
+                      degrees(ST_Azimuth(
+                        ST_LineInterpolatePoint(
+                          c.geom,
+                          GREATEST(
+                            ST_LineLocatePoint(c.geom, p.geom)
+                              - LEAST(15.0 / NULLIF(ST_Length(c.geom::geography), 0), 0.49),
+                            0
+                          )
+                        ),
+                        ST_LineInterpolatePoint(
+                          c.geom,
+                          LEAST(
+                            ST_LineLocatePoint(c.geom, p.geom)
+                              + LEAST(15.0 / NULLIF(ST_Length(c.geom::geography), 0), 0.49),
+                            1
+                          )
+                        )
+                      ))::float8 AS azimut
+                    FROM limite_velocidad_calle_rm c
+                    CROSS JOIN punto p
+                    WHERE c.geom && ST_Expand(p.geom, 0.001)
+                      AND ST_DWithin(c.geom::geography, p.geom::geography, %s)
+                    ORDER BY c.geom <-> p.geom
+                    LIMIT 8
+                    """,
+                    (lng, lat, RADIO_CALLE_M),
+                )
+            except psycopg.errors.UndefinedTable:
+                conn.rollback()
+                return _paso(
+                    "tabla",
+                    "Faltan los límites de velocidad de la RM. "
+                    "Ejecutá servidor/scripts/cargar_limites_velocidad_rm.py.",
+                )
+            candidatos = [dict(fila) for fila in cur.fetchall()]
+    finally:
+        conn.close()
+
+    elegida = elegir_calle(candidatos, normalizar_rumbo(rumbo))
+    if elegida is None:
+        return {
+            "ok": True,
+            "en_rm": True,
+            "limite_kmh": None,
+            "fuente": None,
+            "calle": None,
+            "distancia_m": None,
+            "detalle": "No hay una calle de la red a menos de 40 m.",
+        }
+    return {
+        "ok": True,
+        "en_rm": True,
+        "limite_kmh": int(elegida["limite_kmh"]),
+        "fuente": elegida["fuente"],
+        "calle": elegida["nombre"] or "",
+        "highway": elegida["highway"],
+        "distancia_m": round(float(elegida["distancia_m"]), 1),
+        "tramo_id": elegida["tramo_id"],
+        "detalle": "Límite de la calle más próxima en la Región Metropolitana.",
+    }
 
 
 @app.get("/siniestros/resumen")

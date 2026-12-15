@@ -27,6 +27,7 @@ cd servidor
 source .venv/bin/activate
 python scripts/cargar_siniestros.py
 python scripts/cargar_red_vial_rm_geofabrik.py
+python scripts/cargar_limites_velocidad_rm.py
 ```
 
 Chequeo rapido de carga:
@@ -34,6 +35,13 @@ Chequeo rapido de carga:
 ```bash
 PGPASSWORD=sigis psql -h localhost -p 5432 -U sigis -d mapa -P pager=off -c "SELECT count(*) AS siniestros FROM public.siniestros;"
 PGPASSWORD=sigis psql -h localhost -p 5432 -U sigis -d mapa -P pager=off -c "SELECT count(*) AS vias, min(length_m) AS min_m, max(length_m) AS max_m FROM red_vial_osm_rm;"
+PGPASSWORD=sigis psql -h localhost -p 5432 -U sigis -d mapa -P pager=off -c "SELECT fuente, count(*) FROM limite_velocidad_calle_rm GROUP BY fuente ORDER BY 2 DESC;"
+```
+
+`cargar_limites_velocidad_rm.py` deja en `limite_velocidad_calle_rm` el límite de cada calle de la Región Metropolitana. Si OpenStreetMap trae `maxspeed`, se usa ese valor. Si no, queda el límite legal de CONASET: 50 km/h en zona urbana, 100 km/h en zona rural y 120 km/h en vía rural de dos o más pistas por sentido.
+
+```bash
+curl "http://127.0.0.1:8000/velocidad/limite?lng=-70.648&lat=-33.438"
 ```
 
 ## API
