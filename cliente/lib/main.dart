@@ -8,7 +8,9 @@ import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' hide Size;
 import 'package:sigis/navegacion.dart';
+import 'package:sigis/notificacion_velocidad.dart';
 import 'package:sigis/rutas.dart';
+import 'package:sigis/velocidad.dart';
 
 const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
@@ -312,6 +314,14 @@ class _ConexionPageState extends State<ConexionPage> {
   bool _ubicacionInicialIntentada = false;
   geo.Position? _ultimaPosicionCamara;
   DateTime? _ultimaCamaraNav;
+  bool _vigilar = true;
+  bool _excesoVelocidad = false;
+  bool _avisosSistema = false;
+  String _textoVelocidad = 'Midiendo…';
+  String _detalleVelocidad = 'El primer cálculo llega al minuto de GPS.';
+  MuestraGps? _muestraPrevia;
+  StreamSubscription<geo.Position>? _vigilanciaSub;
+  int _pedidoVelocidad = 0;
 
   @override
   void initState() {
@@ -319,6 +329,7 @@ class _ConexionPageState extends State<ConexionPage> {
     if (widget.autocomprobar) {
       _comprobar();
       _cargarResumenIndice();
+      _iniciarVigilancia();
     }
   }
 
@@ -385,8 +396,237 @@ class _ConexionPageState extends State<ConexionPage> {
     _reintentoVista?.cancel();
     _busquedaTimer?.cancel();
     _posicion?.cancel();
+    _vigilanciaSub?.cancel();
     _destinoCtrl.dispose();
     super.dispose();
+  }
+
+  geo.LocationSettings _ajustesVigilancia() {
+    if (kIsWeb) {
+      return const geo.LocationSettings(
+        accuracy: geo.LocationAccuracy.high,
+        distanceFilter: 0,
+      );
+    }
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return geo.AndroidSettings(
+        accuracy: geo.LocationAccuracy.high,
+        distanceFilter: 0,
+        intervalDuration: const Duration(seconds: 60),
+        foregroundNotificationConfig: const geo.ForegroundNotificationConfig(
+          notificationTitle: 'SIGIS vigila la velocidad',
+          notificationText:
+              'Calcula una vez por minuto si superás el límite en la Región Metropolitana.',
+          notificationChannelName: 'Vigilancia de velocidad',
+          enableWakeLock: true,
+          setOngoing: true,
+        ),
+      );
+    }
+    return const geo.LocationSettings(
+      accuracy: geo.LocationAccuracy.high,
+      distanceFilter: 0,
+    );
+  }
+
+  void _ponerVelocidad(String texto, String detalle, {bool exceso = false}) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _textoVelocidad = texto;
+      _detalleVelocidad = detalle;
+      _excesoVelocidad = exceso;
+    });
+  }
+
+  Future<void> _cerrarAlertaVelocidad() async {
+    if (!_excesoVelocidad && !_avisosSistema) {
+      return;
+    }
+    await retirarAlertaVelocidad();
+  }
+
+  Future<void> _iniciarVigilancia() async {
+    await _vigilanciaSub?.cancel();
+    _vigilanciaSub = null;
+    if (!_vigilar || !mounted) {
+      return;
+    }
+    try {
+      final servicio = await geo.Geolocator.isLocationServiceEnabled();
+      if (!servicio) {
+        _ponerVelocidad('Ubicación apagada', 'Activá el GPS para calcular la velocidad.');
+        return;
+      }
+      var permiso = await geo.Geolocator.checkPermission();
+      if (permiso == geo.LocationPermission.denied) {
+        permiso = await geo.Geolocator.requestPermission();
+      }
+      final permitido = permiso == geo.LocationPermission.whileInUse ||
+          permiso == geo.LocationPermission.always;
+      if (!permitido) {
+        _ponerVelocidad('Sin permiso de ubicación', 'La alerta necesita el GPS.');
+        return;
+      }
+      _muestraPrevia = null;
+      _ponerVelocidad('Midiendo…', 'El primer cálculo llega al minuto de GPS.');
+      _vigilanciaSub = geo.Geolocator.getPositionStream(
+        locationSettings: _ajustesVigilancia(),
+      ).listen(
+        _alGpsVigilancia,
+        onError: (Object error) {
+          _ponerVelocidad('GPS', 'No pude leer la ubicación. $error');
+        },
+      );
+    } catch (error) {
+      _ponerVelocidad('GPS', 'No pude vigilar la velocidad. $error');
+    }
+  }
+
+  Future<void> _cambiarVigilancia(bool activa) async {
+    setState(() => _vigilar = activa);
+    if (!activa) {
+      await _vigilanciaSub?.cancel();
+      _vigilanciaSub = null;
+      _muestraPrevia = null;
+      await _cerrarAlertaVelocidad();
+      _ponerVelocidad(
+        'Alerta apagada',
+        'Activala para medir la velocidad una vez por minuto.',
+      );
+      return;
+    }
+    await pedirPermisoAviso().then((concedido) {
+      if (mounted) {
+        setState(() => _avisosSistema = concedido);
+      }
+    });
+    await _iniciarVigilancia();
+  }
+
+  Future<void> _permitirAvisos() async {
+    final concedido = await pedirPermisoAviso();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _avisosSistema = concedido);
+  }
+
+  void _alGpsVigilancia(geo.Position pos) {
+    if (!_vigilar || !mounted) {
+      return;
+    }
+    final actual = MuestraGps(
+      momento: DateTime.now(),
+      lng: pos.longitude,
+      lat: pos.latitude,
+      precisionMetros: pos.accuracy,
+    );
+    final previa = _muestraPrevia;
+    if (previa == null) {
+      _muestraPrevia = actual;
+      return;
+    }
+    final calculo = calcularVelocidadMinuto(previa, actual);
+    if (calculo == null) {
+      return;
+    }
+    _muestraPrevia = actual;
+    if (!calculo.valida) {
+      _ponerVelocidad('Sin cálculo', calculo.omision ?? 'GPS inestable.');
+      return;
+    }
+    _consultarLimite(actual, calculo);
+  }
+
+  Future<void> _consultarLimite(MuestraGps muestra, CalculoVelocidad calculo) async {
+    final pedido = ++_pedidoVelocidad;
+    final kmh = calculo.kmh!;
+    try {
+      final parametros = <String, String>{
+        'lng': muestra.lng.toString(),
+        'lat': muestra.lat.toString(),
+      };
+      final rumbo = calculo.rumbo;
+      if (rumbo != null) {
+        parametros['rumbo'] = rumbo.toString();
+      }
+      final uri = Uri.parse('$_apiBase/velocidad/limite').replace(queryParameters: parametros);
+      final respuesta = await http.get(uri).timeout(const Duration(seconds: 8));
+      if (!mounted || pedido != _pedidoVelocidad || !_vigilar) {
+        return;
+      }
+      final cuerpo = jsonDecode(respuesta.body);
+      if (cuerpo is! Map<String, dynamic> || cuerpo['ok'] != true) {
+        final detalle = cuerpo is Map ? cuerpo['detalle']?.toString() : null;
+        await _cerrarAlertaVelocidad();
+        _ponerVelocidad('${kmh.round()} km/h', detalle ?? 'No pude consultar el límite.');
+        return;
+      }
+      final limite = LimiteCalle.fromJson(cuerpo);
+      final exceso = superaLimite(
+        kmh: kmh,
+        limiteKmh: limite.limiteKmh,
+        enRm: limite.enRm,
+      );
+      if (!limite.enRm) {
+        await _cerrarAlertaVelocidad();
+        _ponerVelocidad(
+          '${kmh.round()} km/h',
+          'Fuera de la Región Metropolitana. Acá no aviso.',
+        );
+        return;
+      }
+      if (limite.limiteKmh == null) {
+        await _cerrarAlertaVelocidad();
+        _ponerVelocidad(
+          '${kmh.round()} km/h',
+          limite.detalle.isEmpty ? 'No hay una calle cercana.' : limite.detalle,
+        );
+        return;
+      }
+      final calle = (limite.calle == null || limite.calle!.isEmpty) ? 'esta calle' : limite.calle!;
+      final origen = limite.fuente == 'osm' ? 'según la calle' : 'límite legal';
+      if (exceso) {
+        final titulo = 'Superaste el límite';
+        final mensaje =
+            'Vas a ${kmh.round()} km/h y el límite en $calle es ${limite.limiteKmh} km/h.';
+        final publicado = await publicarAlertaVelocidad(titulo: titulo, cuerpo: mensaje);
+        if (!mounted || pedido != _pedidoVelocidad || !_vigilar) {
+          return;
+        }
+        if (publicado) {
+          _avisosSistema = true;
+        }
+        final aviso = publicado || _avisosSistema
+            ? mensaje
+            : '$mensaje Tocá la tarjeta para permitir el aviso del sistema.';
+        _ponerVelocidad('${kmh.round()} km/h', aviso, exceso: true);
+        return;
+      }
+      await _cerrarAlertaVelocidad();
+      _ponerVelocidad(
+        '${kmh.round()} km/h',
+        'Límite ${limite.limiteKmh} km/h · $origen · $calle',
+      );
+    } catch (error) {
+      if (!mounted || pedido != _pedidoVelocidad) {
+        return;
+      }
+      _ponerVelocidad('${kmh.round()} km/h', 'No pude consultar el límite. $error');
+    }
+  }
+
+  Widget _tarjetaVelocidad() {
+    return TarjetaVelocidad(
+      activa: _vigilar,
+      exceso: _excesoVelocidad,
+      texto: _textoVelocidad,
+      detalle: _detalleVelocidad,
+      onCambiar: _cambiarVigilancia,
+      onTocar: _permitirAvisos,
+    );
   }
 
   Future<void> _comprobar() async {
@@ -1395,6 +1635,11 @@ class _ConexionPageState extends State<ConexionPage> {
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
           child: _tarjeta(),
         ),
+        if (widget.autocomprobar)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: _tarjetaVelocidad(),
+          ),
         Expanded(
           child: _Aviso(
             titulo: 'Token de Mapbox no válido',
@@ -1498,6 +1743,13 @@ class _ConexionPageState extends State<ConexionPage> {
             right: 12,
             bottom: 220,
             child: _panelZonaCompacto(),
+          ),
+        if (widget.autocomprobar)
+          Positioned(
+            left: 12,
+            right: 12,
+            top: _navegando ? 108 : 158,
+            child: _tarjetaVelocidad(),
           ),
       ],
     );

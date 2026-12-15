@@ -37,6 +37,8 @@ dependencies:
   http: ^1.6.0
   mapbox_maps_flutter: ^3.35.2
   geolocator: ^14.2.0
+  flutter_local_notifications: ^23.1.0
+  web: ^1.1.2
 
 dev_dependencies:
   flutter_test:
