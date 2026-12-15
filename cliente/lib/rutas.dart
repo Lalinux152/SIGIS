@@ -139,6 +139,8 @@ Uri uriBusqueda({
   };
   if (!inverso) {
     parametros['autocomplete'] = 'true';
+    parametros['country'] = 'cl';
+    parametros['limit'] = '8';
     parametros['types'] = 'address,poi,place,locality,neighborhood,postcode';
     if (cercaLng != null && cercaLat != null) {
       parametros['proximity'] = '${_coord(cercaLng)},${_coord(cercaLat)}';
@@ -169,7 +171,39 @@ Uri uriRuta({
   });
 }
 
-List<Lugar> lugaresDesdeJson(Object? cuerpo) {
+/// Chile continental, Juan Fernández y Rapa Nui.
+bool coordenadaEnChile(double lng, double lat) {
+  final continental =
+      lng >= -76.2 && lng <= -66.0 && lat >= -56.2 && lat <= -17.4;
+  final juanFernandez =
+      lng >= -81.2 && lng <= -77.5 && lat >= -34.0 && lat <= -33.4;
+  final rapaNui =
+      lng >= -109.6 && lng <= -109.0 && lat >= -27.3 && lat <= -26.9;
+  return continental || juanFernandez || rapaNui;
+}
+
+bool _featureEnChile(Map item, double lng, double lat) {
+  final contexto = item['context'];
+  if (contexto is List) {
+    for (final parte in contexto) {
+      if (parte is! Map) {
+        continue;
+      }
+      final id = parte['id']?.toString() ?? '';
+      if (!id.startsWith('country')) {
+        continue;
+      }
+      return parte['short_code']?.toString().toLowerCase() == 'cl';
+    }
+  }
+  final nombre = (item['place_name'] as String?)?.toLowerCase() ?? '';
+  if (nombre.contains('chile')) {
+    return true;
+  }
+  return coordenadaEnChile(lng, lat);
+}
+
+List<Lugar> lugaresDesdeJson(Object? cuerpo, {bool soloChile = false}) {
   if (cuerpo is! Map) {
     throw FalloLugar('Mapbox no devolvió direcciones.');
   }
@@ -194,6 +228,9 @@ List<Lugar> lugaresDesdeJson(Object? cuerpo) {
     final completo = (item['place_name'] as String?)?.trim() ?? '';
     final nombre = texto.isNotEmpty ? texto : completo;
     if (nombre.isEmpty) {
+      continue;
+    }
+    if (soloChile && !_featureEnChile(item, coordenada.lng, coordenada.lat)) {
       continue;
     }
     lugares.add(
@@ -312,7 +349,7 @@ Future<List<Lugar>> buscarLugares({
     inverso: inverso,
   );
   final cuerpo = await _consultar(uri, ruta: false);
-  return lugaresDesdeJson(cuerpo);
+  return lugaresDesdeJson(cuerpo, soloChile: !inverso);
 }
 
 Future<Ruta> calcularRuta({

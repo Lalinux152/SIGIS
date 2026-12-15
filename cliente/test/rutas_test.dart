@@ -9,6 +9,7 @@ void main() {
     expect(uri.toString(), isNot(contains('%2520')));
     expect(uri.queryParameters['access_token'], 'pk.test');
     expect(uri.queryParameters['language'], 'es');
+    expect(uri.queryParameters['country'], 'cl');
     expect(uri.queryParameters['proximity'], isNull);
   });
 
@@ -59,6 +60,35 @@ void main() {
     expect(lugares.single.detalle, 'Avenida 18 de Julio, Montevideo, Uruguay');
     expect(lugares.single.lng, -56.1913);
     expect(lugares.single.lat, -34.9055);
+  });
+
+  test('solo Chile deja Santiago y descarta Montevideo', () {
+    final lugares = lugaresDesdeJson({
+      'features': [
+        {
+          'text': 'Plaza de Armas',
+          'place_name': 'Plaza de Armas, Santiago, Chile',
+          'center': [-70.65, -33.44],
+          'context': [
+            {'id': 'country.1', 'short_code': 'cl', 'text': 'Chile'},
+          ],
+        },
+        {
+          'text': '18 de Julio',
+          'place_name': 'Avenida 18 de Julio, Montevideo, Uruguay',
+          'center': [-56.19, -34.9],
+          'context': [
+            {'id': 'country.2', 'short_code': 'uy', 'text': 'Uruguay'},
+          ],
+        },
+      ],
+    }, soloChile: true);
+
+    expect(lugares, hasLength(1));
+    expect(lugares.single.nombre, 'Plaza de Armas');
+    expect(coordenadaEnChile(-70.65, -33.45), isTrue);
+    expect(coordenadaEnChile(-109.35, -27.12), isTrue);
+    expect(coordenadaEnChile(-56.19, -34.9), isFalse);
   });
 
   test('lee distancia, duración e indicaciones', () {

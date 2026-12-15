@@ -1,6 +1,6 @@
 """Pruebas del planificador RED con una red chica, sin descargar el GTFS."""
 
-from app.red import Parada, Recorrido, Red, RedError, planificar_puntos
+from app.red import Parada, Recorrido, Red, RedError, envolver_opcion, planificar_puntos
 
 
 def red_de_prueba() -> Red:
@@ -33,6 +33,17 @@ def test_transbordo_entre_bus_y_metro():
     assert len(plan["coordenadas"]) >= 2
 
 
+def test_la_opcion_entra_en_el_mismo_formato():
+    plan = planificar_puntos(red_de_prueba(), -33.4502, -70.6602, -33.4302, -70.6202)
+    cuerpo = envolver_opcion(plan)
+    assert cuerpo["ok"] is True
+    assert cuerpo["perfil"] == "red"
+    opcion = cuerpo["opciones"][0]
+    assert opcion["rol"] == "red"
+    assert opcion["tramos"][0]["nivel"] == "red"
+    assert len(opcion["tramos"][0]["coordinates"]) >= 2
+
+
 def test_fuera_de_la_red():
     try:
         planificar_puntos(red_de_prueba(), 0, 0, 1, 1)
@@ -44,5 +55,6 @@ def test_fuera_de_la_red():
 
 if __name__ == "__main__":
     test_transbordo_entre_bus_y_metro()
+    test_la_opcion_entra_en_el_mismo_formato()
     test_fuera_de_la_red()
     print("red ok")
