@@ -109,6 +109,41 @@ void main() {
     expect(metros, lessThan(150));
   });
 
+  test('detecta desvío y prioriza zona de alto riesgo sobre media', () {
+    final tramos = [
+      const TramoColor(
+        nivel: 'bajo',
+        coordenadas: [
+          [-70.6500, -33.4500],
+          [-70.6490, -33.4500],
+        ],
+      ),
+      const TramoColor(
+        nivel: 'medio',
+        coordenadas: [
+          [-70.6488, -33.4502],
+          [-70.6480, -33.4502],
+        ],
+      ),
+      const TramoColor(
+        nivel: 'alto',
+        coordenadas: [
+          [-70.6495, -33.4501],
+          [-70.6485, -33.4501],
+        ],
+      ),
+    ];
+
+    final sobreRuta = distanciaARutaMetros(-70.6495, -33.4500, tramos);
+    expect(sobreRuta, lessThan(40));
+    expect(fueraDeRuta(distanciaMetros: sobreRuta), isFalse);
+    expect(fueraDeRuta(distanciaMetros: 90), isTrue);
+
+    final zona = zonaRiesgoCercana(-70.6495, -33.45005, tramos);
+    expect(zona, isNotNull);
+    expect(zona!.nivel, 'alto');
+  });
+
   testWidgets('la hoja muestra las tres formas de llegar', (tester) async {
     final opciones = opcionesDesdeJson({
       'ok': true,

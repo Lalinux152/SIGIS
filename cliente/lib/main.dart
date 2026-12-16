@@ -9,9 +9,11 @@ import 'package:geolocator/geolocator.dart' as geo;
 import 'package:http/http.dart' as http;
 import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' hide Size;
 import 'package:sigis/navegacion.dart';
+import 'package:sigis/notificacion_riesgo.dart';
 import 'package:sigis/notificacion_velocidad.dart';
 import 'package:sigis/rutas.dart';
 import 'package:sigis/velocidad.dart';
+import 'package:sigis/voz_navegacion.dart';
 
 const _apiBaseDefinida = String.fromEnvironment('API_BASE');
 const accessToken = String.fromEnvironment('ACCESS_TOKEN');
@@ -383,6 +385,16 @@ class _ConexionPageState extends State<ConexionPage>
   MuestraGps? _muestraPrevia;
   StreamSubscription<geo.Position>? _vigilanciaSub;
   int _pedidoVelocidad = 0;
+  final VozNavegacion _voz = VozNavegacion();
+  bool _vozActiva = true;
+  bool _recalculando = false;
+  int _lecturasFueraRuta = 0;
+  DateTime? _ultimoRecalculo;
+  AlertaZonaRiesgo? _alertaRiesgoVista;
+  int? _ultimoTramoRiesgoAvisado;
+  DateTime? _ultimoAvisoRiesgo;
+  int _pasoAnunciado = -1;
+  final Set<String> _avisosProximidadPaso = {};
 
   @override
   void initState() {
@@ -508,6 +520,7 @@ class _ConexionPageState extends State<ConexionPage>
     _busquedaTimer?.cancel();
     _posicion?.cancel();
     _vigilanciaSub?.cancel();
+    _voz.dispose();
     _destinoCtrl.dispose();
     _origenCtrl.dispose();
     super.dispose();
@@ -1966,25 +1979,51 @@ class _ConexionPageState extends State<ConexionPage>
     setState(() {
       _navegando = true;
       _pasoNav = 0;
+      _recalculando = false;
+      _lecturasFueraRuta = 0;
+      _alertaRiesgoVista = null;
+      _ultimoTramoRiesgoAvisado = null;
+      _pasoAnunciado = -1;
+      _avisosProximidadPaso.clear();
     });
+    _voz.mutada = !_vozActiva;
+    await _voz.init();
     await _dibujarRutas();
     final origen = _origenNav;
     if (origen != null) {
       await _volar(origen.lng, origen.lat, 17.2);
     }
+    await _anunciarPasoActual(forzar: true);
     await _seguirPosicion();
   }
 
   Future<void> _salirNavegacion() async {
     await _posicion?.cancel();
+    await _voz.silenciar();
+    await retirarAlertaRiesgo();
     _ultimaPosicionCamara = null;
     _ultimaCamaraNav = null;
     if (!mounted) {
       return;
     }
-    setState(() => _navegando = false);
+    setState(() {
+      _navegando = false;
+      _recalculando = false;
+      _alertaRiesgoVista = null;
+      _lecturasFueraRuta = 0;
+    });
     await _dibujarRutas();
     await _encuadrarRutas();
+  }
+
+  void _alternarVoz() {
+    setState(() {
+      _vozActiva = !_vozActiva;
+      _voz.mutada = !_vozActiva;
+    });
+    if (!_vozActiva) {
+      _voz.silenciar();
+    }
   }
 
   Future<void> _seguirPosicion() async {
@@ -2004,7 +2043,193 @@ class _ConexionPageState extends State<ConexionPage>
           setState(() => _posicionViva = pos);
           _actualizarCamaraNavegacion(pos);
           _avanzarPaso(pos.longitude, pos.latitude);
+          _avisarProximidadPaso(pos.longitude, pos.latitude);
+          _vigilarDesvio(pos.longitude, pos.latitude);
+          _vigilarZonaRiesgo(pos.longitude, pos.latitude);
         });
+  }
+
+  Future<void> _anunciarPasoActual({bool forzar = false}) async {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.pasos.isEmpty) {
+      return;
+    }
+    final indice = _pasoNav.clamp(0, elegida.pasos.length - 1);
+    if (!forzar && indice == _pasoAnunciado) {
+      return;
+    }
+    _pasoAnunciado = indice;
+    await _voz.anunciarPaso(elegida.pasos[indice]);
+  }
+
+  void _avisarProximidadPaso(double lng, double lat) {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.pasos.isEmpty || _recalculando) {
+      return;
+    }
+    final indice = _pasoNav.clamp(0, elegida.pasos.length - 1);
+    final paso = elegida.pasos[indice];
+    if (paso.lng == null || paso.lat == null) {
+      return;
+    }
+    final metros = distanciaMetros(lng, lat, paso.lng!, paso.lat!);
+    for (final umbral in const [200.0, 100.0, 50.0]) {
+      if (metros > umbral) {
+        continue;
+      }
+      final clave = '$indice-$umbral';
+      if (_avisosProximidadPaso.contains(clave)) {
+        continue;
+      }
+      _avisosProximidadPaso.add(clave);
+      final dist = umbral == 50
+          ? 'en cincuenta metros'
+          : umbral == 100
+          ? 'en cien metros'
+          : 'en doscientos metros';
+      _voz.decir('$dist, ${frasePaso(paso)}');
+      break;
+    }
+  }
+
+  void _vigilarDesvio(double lng, double lat) {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.tramos.isEmpty || _recalculando) {
+      return;
+    }
+    final distancia = distanciaARutaMetros(lng, lat, elegida.tramos);
+    if (fueraDeRuta(distanciaMetros: distancia)) {
+      _lecturasFueraRuta += 1;
+    } else {
+      _lecturasFueraRuta = 0;
+      return;
+    }
+    final ahora = DateTime.now();
+    final enfriamiento = _ultimoRecalculo != null &&
+        ahora.difference(_ultimoRecalculo!).inSeconds < 20;
+    if (_lecturasFueraRuta < 3 || enfriamiento) {
+      return;
+    }
+    _recalcularPorDesvio();
+  }
+
+  Future<void> _recalcularPorDesvio() async {
+    final destino = _destinoNav;
+    if (destino == null || _recalculando || !_navegando) {
+      return;
+    }
+    final viva = _posicionViva;
+    if (viva == null) {
+      return;
+    }
+    final rolPreferido = _opcionElegida?.rol;
+    setState(() {
+      _recalculando = true;
+      _lecturasFueraRuta = 0;
+      _ultimoRecalculo = DateTime.now();
+    });
+    await _voz.decir('Te desviaste. Recalculando la ruta.', forzar: true);
+    await _elegirApi();
+    try {
+      final uri = Uri.parse('$_apiBase/rutas/opciones').replace(
+        queryParameters: {
+          'origen_lng': viva.longitude.toString(),
+          'origen_lat': viva.latitude.toString(),
+          'destino_lng': destino.lng.toString(),
+          'destino_lat': destino.lat.toString(),
+          'perfil': _perfilNav,
+        },
+      );
+      final respuesta = await http
+          .get(uri)
+          .timeout(const Duration(seconds: 50));
+      final cuerpo = jsonDecode(respuesta.body);
+      final opciones = opcionesDesdeJson(cuerpo);
+      if (!mounted || !_navegando) {
+        return;
+      }
+      var seleccion = 0;
+      if (rolPreferido != null) {
+        final indice = opciones.indexWhere((o) => o.rol == rolPreferido);
+        if (indice >= 0) {
+          seleccion = indice;
+        }
+      }
+      setState(() {
+        _opciones = opciones;
+        _seleccionRuta = seleccion;
+        _pasoNav = 0;
+        _pasoAnunciado = -1;
+        _avisosProximidadPaso.clear();
+        _alertaRiesgoVista = null;
+        _ultimoTramoRiesgoAvisado = null;
+        _origenNav = Lugar(
+          nombre: 'Tu ubicación',
+          detalle: 'Posición actual',
+          lng: viva.longitude,
+          lat: viva.latitude,
+        );
+        _recalculando = false;
+      });
+      await _dibujarRutas();
+      await _anunciarPasoActual(forzar: true);
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _recalculando = false);
+      await _voz.decir('No pude recalcular la ruta.', forzar: true);
+    }
+  }
+
+  Future<void> _vigilarZonaRiesgo(double lng, double lat) async {
+    final elegida = _opcionElegida;
+    if (elegida == null || elegida.tramos.isEmpty || _recalculando) {
+      return;
+    }
+    final zona = zonaRiesgoCercana(lng, lat, elegida.tramos);
+    if (!mounted) {
+      return;
+    }
+    if (zona == null) {
+      if (_alertaRiesgoVista != null) {
+        setState(() => _alertaRiesgoVista = null);
+        await retirarAlertaRiesgo();
+      }
+      return;
+    }
+    if (_alertaRiesgoVista?.indiceTramo != zona.indiceTramo ||
+        _alertaRiesgoVista?.nivel != zona.nivel) {
+      setState(() => _alertaRiesgoVista = zona);
+    }
+    final ahora = DateTime.now();
+    final mismoTramo = _ultimoTramoRiesgoAvisado == zona.indiceTramo;
+    final espera = zona.nivel == 'alto'
+        ? const Duration(seconds: 40)
+        : const Duration(seconds: 90);
+    if (mismoTramo &&
+        _ultimoAvisoRiesgo != null &&
+        ahora.difference(_ultimoAvisoRiesgo!) < espera) {
+      return;
+    }
+    _ultimoTramoRiesgoAvisado = zona.indiceTramo;
+    _ultimoAvisoRiesgo = ahora;
+    final alto = zona.nivel == 'alto';
+    final titulo = alto ? 'Zona de alto riesgo' : 'Zona de riesgo medio';
+    final cuerpo = alto
+        ? 'Entrá a un tramo de alto riesgo. Circulá con máxima precaución.'
+        : 'Te acercás a un tramo de riesgo medio. Prestá atención.';
+    await publicarAlertaRiesgo(
+      nivel: zona.nivel,
+      titulo: titulo,
+      cuerpo: cuerpo,
+    );
+    await _voz.decir(
+      alto
+          ? 'Atención. Zona de alto riesgo adelante.'
+          : 'Zona de riesgo medio adelante.',
+      forzar: true,
+    );
   }
 
   Future<void> _actualizarCamaraNavegacion(geo.Position posicion) async {
@@ -2074,6 +2299,7 @@ class _ConexionPageState extends State<ConexionPage>
     final metros = distanciaMetros(lng, lat, paso.lng!, paso.lat!);
     if (metros < 35 && indice + 1 < elegida.pasos.length) {
       setState(() => _pasoNav = indice + 1);
+      _anunciarPasoActual(forzar: true);
     }
   }
 
@@ -2175,7 +2401,12 @@ class _ConexionPageState extends State<ConexionPage>
               mainAxisSize: MainAxisSize.min,
               children: [
                 _navegando && paso != null
-                    ? BannerManiobra(paso: paso, distancia: _textoPaso(paso))
+                    ? BannerManiobra(
+                        paso: paso,
+                        distancia: _textoPaso(paso),
+                        alertaRiesgo: _alertaRiesgoVista,
+                        recalculando: _recalculando,
+                      )
                     : BarraBusqueda(
                         controlador: _destinoCtrl,
                         controladorOrigen: _origenCtrl,
@@ -2252,6 +2483,9 @@ class _ConexionPageState extends State<ConexionPage>
                 onElegir: _elegirOpcion,
                 onIniciar: _iniciarRuta,
                 onSalir: _salirNavegacion,
+                vozActiva: _vozActiva,
+                onAlternarVoz: _alternarVoz,
+                recalculando: _recalculando,
               ),
             ),
           )
