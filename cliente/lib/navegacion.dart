@@ -612,7 +612,7 @@ class HojaRuta extends StatelessWidget {
           Text(error!, style: const TextStyle(color: colorAlto))
         else
           SizedBox(
-            height: 132,
+            height: 156,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: opciones.length,
@@ -750,22 +750,26 @@ class _TarjetaOpcion extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(16),
         child: SizedBox(
-          width: 168,
+          width: 210,
           child: Padding(
             padding: const EdgeInsets.all(12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
                       child: Text(
                         opcion.etiqueta.toUpperCase(),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: activa ? colorSigis : const Color(0xFF6B675F),
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
                           letterSpacing: 0.4,
+                          height: 1.2,
                         ),
                       ),
                     ),

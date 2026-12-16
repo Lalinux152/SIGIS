@@ -12,6 +12,7 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
 
+from .cuadras_pintadas import precargar_cuadras, responder_vista
 from .red import RedError, obtener_red, planificar_puntos, precargar
 from .rutas_riesgo import calcular_opciones
 from .velocidad import RADIO_CALLE_M, elegir_calle, normalizar_rumbo
@@ -24,6 +25,12 @@ app = FastAPI(title="SIGIS", version="0.1.0")
 @app.on_event("startup")
 def _precargar_red() -> None:
     threading.Thread(target=precargar, daemon=True).start()
+    threading.Thread(
+        target=precargar_cuadras,
+        args=(conninfo(),),
+        daemon=True,
+        name="cuadras-rm",
+    ).start()
 
 
 app.add_middleware(
@@ -190,118 +197,6 @@ def _direccion(fila: dict) -> str:
     return comuna or _texto(fila.get("region")) or "sin dirección"
 
 
-def _nivel_cuadra(fallecidos: int, cantidad: int) -> tuple[str, str]:
-    if fallecidos > 0:
-        return "alto", "Alto"
-    if cantidad > 0:
-        return "medio", "Medio"
-    return "bajo", ""
-
-
-# Por encima de esto la vista trae demasiadas cuadras: la consulta pasa de 20 s
-# y el GeoJSON no entra en el canal de Android. Hay que acercar el mapa.
-_MAX_CUADRAS_VISTA = 1800
-# Un polígono de relleno quedó con decenas de miles de km². Unirlo por su
-# caja completa recorre casi todos los siniestros y la consulta no termina.
-_AREA_MAX_CUADRA_M2 = 2_000_000
-
-
-def _features_cuadras(cur, oeste: float, sur: float, este: float, norte: float) -> list[dict]:
-    """Pinta cada cuadra. Donde no hay calles, la cara se estira hasta la calle siguiente."""
-    cur.execute("SELECT to_regclass('public.cuadras_rm') AS tabla")
-    if cur.fetchone()["tabla"] is None:
-        raise LookupError(
-            "Todavía no están listas las cuadras. Se están armando a partir de las calles."
-        )
-    cur.execute(
-        """
-        WITH vista AS (
-          SELECT ST_MakeEnvelope(%s, %s, %s, %s, 4326) AS geom
-        ),
-        caras AS (
-          SELECT
-            c.id,
-            c.area_m2,
-            CASE
-              WHEN c.area_m2 > ST_Area(v.geom::geography) * 1.15
-                THEN ST_CollectionExtract(ST_Intersection(c.geom, v.geom), 3)
-              ELSE c.geom
-            END AS geom
-          FROM cuadras_rm c
-          JOIN vista v ON c.geom && v.geom
-          WHERE c.area_m2 <= %s
-        ),
-        limpias AS (
-          SELECT id, area_m2, (ST_Dump(geom)).geom AS geom
-          FROM caras
-          WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
-        )
-        SELECT
-          l.id,
-          l.area_m2,
-          COALESCE(COUNT(s.fid), 0)::int AS cantidad,
-          COALESCE(COUNT(s.fid) FILTER (WHERE COALESCE(s.fallecidos, 0) > 0), 0)::int AS con_muertos,
-          COALESCE(SUM(COALESCE(s.fallecidos, 0)), 0)::int AS fallecidos,
-          ST_X(ST_PointOnSurface(l.geom))::float8 AS lng,
-          ST_Y(ST_PointOnSurface(l.geom))::float8 AS lat,
-          ST_AsGeoJSON(ST_SimplifyPreserveTopology(l.geom, 0.00002), 5)::text AS geom_json
-        FROM limpias l
-        LEFT JOIN siniestros s
-          ON s.geom && ST_Expand(l.geom, 0.00028)
-         AND ST_DWithin(l.geom::geography, s.geom::geography, 22)
-        WHERE GeometryType(l.geom) IN ('POLYGON', 'MULTIPOLYGON')
-          AND ST_Area(l.geom::geography) > 80
-        GROUP BY l.id, l.area_m2, l.geom
-        """,
-        (oeste, sur, este, norte, _AREA_MAX_CUADRA_M2),
-    )
-    features: list[dict] = []
-    for fila in cur.fetchall():
-        if not fila["geom_json"] or fila["lng"] is None or fila["lat"] is None:
-            continue
-        cantidad = int(fila["cantidad"])
-        fallecidos = int(fila["fallecidos"])
-        con_muertos = int(fila["con_muertos"])
-        nivel, rotulo = _nivel_cuadra(fallecidos, cantidad)
-        achurado = cantidad > 0 and con_muertos / cantidad > 0.70
-        area = float(fila["area_m2"] or 0)
-        radio = max(120, min(1500, int(area ** 0.5)))
-        parte = (
-            f"{con_muertos} de {cantidad} siniestros con fallecidos"
-            if cantidad
-            else "Sin siniestros"
-        )
-        features.append(
-            {
-                "type": "Feature",
-                "geometry": json.loads(fila["geom_json"]),
-                "properties": {
-                    "agrupado": True,
-                    "cantidad": cantidad,
-                    "fallecidos": fallecidos,
-                    "con_muertos": con_muertos,
-                    "nivel_zona": nivel,
-                    "etiqueta_zona": rotulo,
-                    "achurado": achurado,
-                    "rotular": False,
-                    "lng": fila["lng"],
-                    "lat": fila["lat"],
-                    "radio": radio,
-                    "titulo": (
-                        f"Cuadra · {cantidad} siniestros"
-                        if cantidad
-                        else "Cuadra sin siniestros"
-                    ),
-                    "detalle": (
-                        f"{parte}. "
-                        "La cuadra llega hasta las calles que la rodean."
-                    ),
-                },
-            }
-        )
-    return features
-
-
 def _filtro_comuna(comuna: str | None) -> str | None:
     if comuna is None:
         return None
@@ -330,100 +225,15 @@ def siniestros(
     norte: float = 85,
     zoom: float = 1,
 ) -> dict:
-    """Pinta las cuadras de la vista. Las calles y el agua quedan sin cubrir."""
+    """Recorta las cuadras ya pintadas al iniciar el servidor."""
     oeste = _acotar(oeste, -180, 180)
     este = _acotar(este, -180, 180)
     sur = _acotar(sur, -85, 85)
     norte = _acotar(norte, -85, 85)
     if sur > norte:
         sur, norte = norte, sur
-    zoom = _acotar(zoom, 0, 22)
-    cajas = _envelopes(oeste, sur, este, norte)
-
-    try:
-        conn = psycopg.connect(conninfo())
-    except Exception as exc:
-        return _paso("postgres", _detalle_postgres(exc))
-
-    try:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SET statement_timeout = '40s'")
-            try:
-                cur.execute("SELECT COUNT(*)::int AS total FROM siniestros")
-            except psycopg.errors.UndefinedTable:
-                conn.rollback()
-                return _paso(
-                    "tabla",
-                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
-                    "y servidor/scripts/cargar_siniestros.py.",
-                )
-            total = cur.fetchone()["total"]
-
-            en_vista = 0
-            for caja in cajas:
-                cur.execute(
-                    """
-                    SELECT COUNT(*)::int AS n
-                    FROM siniestros
-                    WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                    """,
-                    caja,
-                )
-                en_vista += cur.fetchone()["n"]
-
-            try:
-                cuadras_vista = 0
-                for caja in cajas:
-                    cur.execute(
-                        """
-                        SELECT COUNT(*)::int AS n
-                        FROM cuadras_rm
-                        WHERE geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
-                          AND area_m2 <= %s
-                        """,
-                        (*caja, _AREA_MAX_CUADRA_M2),
-                    )
-                    cuadras_vista += cur.fetchone()["n"]
-            except psycopg.errors.UndefinedTable:
-                conn.rollback()
-                return _paso(
-                    "cuadras",
-                    "Todavía no están listas las cuadras. Se están armando a partir de las calles.",
-                )
-            if cuadras_vista > _MAX_CUADRAS_VISTA:
-                return {
-                    "ok": True,
-                    "paso": "zoom",
-                    "detalle": "Hay demasiadas cuadras en esta vista.",
-                    "aviso": "Acercá el mapa para pintar las cuadras.",
-                    "total": total,
-                    "en_vista": en_vista,
-                    "devueltos": 0,
-                    "agrupados": True,
-                    "recorte": False,
-                    "geojson": {"type": "FeatureCollection", "features": []},
-                }
-
-            features: list[dict] = []
-            try:
-                for caja in cajas:
-                    features.extend(_features_cuadras(cur, *caja))
-            except LookupError as exc:
-                return _paso("cuadras", str(exc))
-
-            return {
-                "ok": True,
-                "paso": "listo",
-                "detalle": "Cuadras pintadas entre las calles. El agua queda libre.",
-                "total": total,
-                "en_vista": en_vista,
-                "devueltos": len(features),
-                "agrupados": True,
-                "recorte": False,
-                "geojson": {"type": "FeatureCollection", "features": features},
-            }
-    finally:
-        conn.close()
+    _acotar(zoom, 0, 22)
+    return responder_vista(_envelopes(oeste, sur, este, norte))
 
 
 @app.get("/red/ruta")
@@ -451,7 +261,7 @@ def rutas_opciones(
     destino_lat: float,
     perfil: str = Query(default="auto"),
 ) -> dict:
-    """Hasta tres caminos (segura, mixta y rápida) puntuados con el índice 2022-2025."""
+    """Hasta tres caminos puntuados con el índice 2022-2025. Una sola ruta óptima solo si la de menor riesgo es también la más corta."""
     return calcular_opciones(
         origen_lng=origen_lng,
         origen_lat=origen_lat,
