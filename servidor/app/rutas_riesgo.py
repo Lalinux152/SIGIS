@@ -1,4 +1,9 @@
-"""Opciones de ruta rápida, segura y mixta usando el índice 2022-2025."""
+"""Opciones de ruta rápida, segura y mixta usando el índice 2022-2025.
+
+Una sola ruta óptima solo si la de menor riesgo es también la más corta.
+En cualquier otro caso se muestran las opciones. Se descartan vueltas,
+pasos repetidos por el mismo lugar y recorridos alargados.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +17,10 @@ from datetime import datetime
 UMBRAL_METROS = 75.0
 PASO_MUESTRA_M = 80.0
 MAX_MUESTRAS = 140
+RADIO_REPETICION_M = 50.0
+SEPARACION_REPETICION_M = 200.0
+RETROCESO_MAX_M = 750.0
+FACTOR_LARGO = 1.85
 
 COLORES = {
     "bajo": "bajo",
@@ -149,19 +158,116 @@ def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
     return grupos
 
 
+def _xy(origen: list[float], lng: float, lat: float) -> tuple[float, float]:
+    cos = math.cos(math.radians(origen[1])) or 1.0
+    return (
+        (lng - origen[0]) * 111_320 * cos,
+        (lat - origen[1]) * 111_320,
+    )
+
+
+def ruta_con_vuelta(coordenadas: list[list[float]]) -> bool:
+    """True si el trazo repite una ubicación o se aleja mucho del destino."""
+    if len(coordenadas) < 3:
+        return False
+    puntos = muestrear(coordenadas, paso_m=40, max_puntos=500)
+    if len(puntos) < 3:
+        return False
+    origen = coordenadas[0]
+    planos = [(_xy(origen, punto["lng"], punto["lat"]), punto["s"]) for punto in puntos]
+    return _repite_ubicacion(planos) or _retrocede(planos)
+
+
+def _repite_ubicacion(planos: list[tuple[tuple[float, float], float]]) -> bool:
+    largo = planos[-1][1]
+    celda = RADIO_REPETICION_M
+    celdas: dict[tuple[int, int], list[int]] = {}
+    for indice, ((x, y), _) in enumerate(planos):
+        clave = (math.floor(x / celda), math.floor(y / celda))
+        celdas.setdefault(clave, []).append(indice)
+    radio2 = RADIO_REPETICION_M ** 2
+    for indice, ((x, y), recorrido) in enumerate(planos):
+        cx, cy = math.floor(x / celda), math.floor(y / celda)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for otro in celdas.get((cx + dx, cy + dy), []):
+                    if otro <= indice:
+                        continue
+                    (ox, oy), recorrido_otro = planos[otro]
+                    if recorrido_otro - recorrido < SEPARACION_REPETICION_M:
+                        continue
+                    if recorrido <= 70 and recorrido_otro >= largo - 70:
+                        continue
+                    if (ox - x) ** 2 + (oy - y) ** 2 <= radio2:
+                        return True
+    return False
+
+
+def _retrocede(planos: list[tuple[tuple[float, float], float]]) -> bool:
+    fx, fy = planos[-1][0]
+
+    def queda(punto: tuple[float, float]) -> float:
+        return math.hypot(punto[0] - fx, punto[1] - fy)
+
+    mejor = queda(planos[0][0])
+    peor = 0.0
+    for (punto, _) in planos:
+        distancia = queda(punto)
+        if distancia < mejor:
+            mejor = distancia
+        else:
+            peor = max(peor, distancia - mejor)
+    return peor >= RETROCESO_MAX_M
+
+
+def _demasiado_larga(distancia: float, referencia: float) -> bool:
+    if referencia <= 0:
+        return False
+    return distancia > referencia * FACTOR_LARGO
+
+
+def filtrar_caminos(caminos: list[dict]) -> list[dict]:
+    """Quita vueltas, ubicaciones repetidas y recorridos mucho más largos que el más corto."""
+    if not caminos:
+        return []
+    limpias = [camino for camino in caminos if not ruta_con_vuelta(camino["coordenadas"])]
+    base = limpias or [min(caminos, key=lambda camino: (camino["distancia_metros"], camino["duracion_segundos"]))]
+    corta = min(camino["distancia_metros"] for camino in base)
+    utiles = [camino for camino in base if not _demasiado_larga(camino["distancia_metros"], corta)]
+    return utiles or [min(base, key=lambda camino: camino["distancia_metros"])]
+
+
+def _distancia(ruta: dict) -> float:
+    if ruta.get("distancia_metros") is not None:
+        return float(ruta["distancia_metros"])
+    return float(ruta["duracion_segundos"])
+
+
 def asignar_roles(rutas: list[dict]) -> list[dict]:
     if not rutas:
         return []
-    if len(rutas) == 1:
-        rutas[0]["rol"] = "segura"
-        return rutas
-    por_tiempo = sorted(rutas, key=lambda ruta: (ruta["duracion_segundos"], ruta["riesgo"]))
-    por_riesgo = sorted(rutas, key=lambda ruta: (ruta["riesgo"], ruta["duracion_segundos"]))
+    for ruta in rutas:
+        ruta.pop("rol", None)
+    por_tiempo = sorted(
+        rutas,
+        key=lambda ruta: (ruta["duracion_segundos"], ruta["riesgo"], _distancia(ruta)),
+    )
+    por_riesgo = sorted(
+        rutas,
+        key=lambda ruta: (ruta["riesgo"], _distancia(ruta), ruta["duracion_segundos"]),
+    )
+    por_distancia = sorted(
+        rutas,
+        key=lambda ruta: (_distancia(ruta), ruta["riesgo"], ruta["duracion_segundos"]),
+    )
     rapida = por_tiempo[0]
     segura = por_riesgo[0]
-    if segura is rapida:
-        segura = por_riesgo[0]
-        rapida = por_tiempo[1]
+    corta = por_distancia[0]
+    if segura is corta:
+        segura["rol"] = "optima"
+        return [segura]
+    if rapida is segura:
+        rapida = next(ruta for ruta in por_tiempo if ruta is not segura)
     resto = [ruta for ruta in rutas if ruta is not segura and ruta is not rapida]
     if resto:
         def balance(ruta: dict) -> float:
@@ -180,6 +286,12 @@ def textos(ruta: dict) -> tuple[str, str, str]:
     rol = ruta.get("rol")
     altas = int(ruta.get("zonas_altas") or 0)
     medias = int(ruta.get("zonas_medias") or 0)
+    if rol == "optima":
+        if altas == 0 and medias == 0:
+            detalle = "Sin zonas de riesgo en el trayecto"
+        else:
+            detalle = f"La más corta y la de menor riesgo · {altas} alta, {medias} media"
+        return "Ruta óptima (segura y rápida)", "Menor tiempo y menor exposición", detalle
     if rol == "rapida":
         detalle = (
             "Sin zonas de riesgo alto"
@@ -264,6 +376,16 @@ def _parecida(una: dict, otra: dict) -> bool:
         abs(una["duracion_segundos"] - otra["duracion_segundos"]) < 25
         and abs(una["distancia_metros"] - otra["distancia_metros"]) < 120
     )
+
+
+def _alternativa_util(candidato: dict, caminos: list[dict]) -> bool:
+    if any(_parecida(candidato, existente) for existente in caminos):
+        return False
+    if ruta_con_vuelta(candidato["coordenadas"]):
+        return False
+    referencia = [camino for camino in caminos if not ruta_con_vuelta(camino["coordenadas"])] or caminos
+    corta = min(camino["distancia_metros"] for camino in referencia)
+    return not _demasiado_larga(candidato["distancia_metros"], corta)
 
 
 def pedir_caminos(token: str, puntos: list[tuple[float, float]], perfil: str) -> list[dict]:
@@ -437,6 +559,7 @@ def calcular_opciones(
             error = str(exc)
     if not caminos:
         return {"ok": False, "paso": "mapbox", "detalle": error or "No pude trazar la ruta."}
+    caminos = filtrar_caminos(caminos)
     if len(caminos) < 3:
         for lado in (1, -1):
             if len(caminos) >= 3:
@@ -447,10 +570,11 @@ def calcular_opciones(
             except RuntimeError:
                 continue
             for candidato in extra:
-                if any(_parecida(candidato, existente) for existente in caminos):
+                if not _alternativa_util(candidato, caminos):
                     continue
                 caminos.append(candidato)
                 break
+    caminos = filtrar_caminos(caminos)
 
     try:
         conn = psycopg.connect(conninfo)
