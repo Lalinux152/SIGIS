@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import argparse
+import gc
 import json
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -23,7 +26,34 @@ ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
 MODEL_DIR = ROOT / "modelos"
 REPORT_DIR = ROOT / "reports"
-MODEL_PATH = MODEL_DIR / "indice_dinamico_v3.joblib"
+
+# Versiones del dataset de Fase 3. v3 usa solo los meses con siniestros (018);
+# v4 usa el calendario completo con ceros (021). La v3 sigue siendo el valor por defecto.
+VERSIONES = {
+    "v3": {
+        "dataset": "fase3_tramo_mes_dataset_rm",
+        "tabla_score": "indice_dinamico_tramo_mes_rm",
+        "sql": "sql/018_fase3_dataset_ml_rm.sql",
+        "dataset_version": "rm_2020_plus_ml_v3",
+    },
+    "v4": {
+        "dataset": "fase3_tramo_mes_calendario_rm",
+        "tabla_score": "indice_dinamico_tramo_mes_calendario_rm",
+        "sql": "sql/021_fase3_dataset_ml_calendario_rm.sql",
+        "dataset_version": "rm_2020_plus_ml_calendario_v4",
+    },
+}
+
+COLUMNAS_TEXTO = ["highway", "clase_via_preliminar", "tipo_dia", "franja_horaria"]
+COLUMNAS_FLOAT = [
+    "length_m",
+    "proporcion_vulnerables",
+    "h_severidad_km",
+    "f_frecuencia_km",
+    "roll3_siniestros",
+    "roll3_severidad",
+    "e_norm",
+]
 
 
 def leer_env(path: Path) -> dict[str, str]:
@@ -54,8 +84,10 @@ def conninfo() -> str:
     )
 
 
-def cargar_dataset(conn: psycopg.Connection) -> pd.DataFrame:
-    query = """
+def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
+    """Lee el dataset con COPY a un CSV temporal: el calendario completo (v4) tiene
+    millones de filas y no cabe en memoria como lista de diccionarios."""
+    query = f"""
         SELECT
           periodo,
           periodo_objetivo,
@@ -85,17 +117,36 @@ def cargar_dataset(conn: psycopg.Connection) -> pd.DataFrame:
           e_norm,
           y_siniestros_next,
           y_severidad_next
-        FROM fase3_tramo_mes_dataset_rm
+        FROM {tabla}
     """
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute("SET statement_timeout = '120s'")
-        cur.execute(query)
-        rows = cur.fetchall()
-    if not rows:
-        raise RuntimeError(
-            "fase3_tramo_mes_dataset_rm no tiene filas. Ejecuta primero sql/018_fase3_dataset_ml_rm.sql"
-        )
-    return pd.DataFrame(rows)
+    with tempfile.NamedTemporaryFile(suffix=".csv") as tmp:
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = 0")
+            with open(tmp.name, "wb") as destino:
+                with cur.copy(f"COPY ({query}) TO STDOUT WITH (FORMAT csv, HEADER true)") as copy:
+                    for bloque in copy:
+                        destino.write(bloque)
+        dtypes = {c: "category" for c in COLUMNAS_TEXTO}
+        dtypes.update({c: "float64" for c in COLUMNAS_FLOAT})
+        # Por bloques, para no tener a la vez el CSV completo como texto y el DataFrame.
+        bloques = []
+        for bloque in pd.read_csv(
+            tmp.name, dtype=dtypes, parse_dates=["periodo", "periodo_objetivo"], chunksize=500_000
+        ):
+            enteros = [
+                c for c in bloque.columns
+                if pd.api.types.is_integer_dtype(bloque[c]) and c not in ("osm_way_id", "tramo_id")
+            ]
+            bloque[enteros] = bloque[enteros].astype("int32")
+            bloques.append(bloque)
+        df = pd.concat(bloques, ignore_index=True)
+        del bloques
+        for c in COLUMNAS_TEXTO:  # las categorias de cada bloque pueden diferir
+            df[c] = df[c].astype("category")
+    if df.empty:
+        raise RuntimeError(f"{tabla} no tiene filas. Ejecuta primero el SQL que la crea.")
+    df["osm_way_id"] = df["osm_way_id"].astype("Int64")
+    return df
 
 
 def calcular_nivel(score: float) -> str:
@@ -109,7 +160,8 @@ def calcular_nivel(score: float) -> str:
 
 
 def preprocesar_features(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
+    # En el mismo DataFrame (sin copia): con el calendario completo una copia no cabe en memoria.
+    out = df
     out["mes_sin"] = np.sin(2.0 * np.pi * out["mes"] / 12.0)
     out["mes_cos"] = np.cos(2.0 * np.pi * out["mes"] / 12.0)
     out["trend_siniestros"] = out["roll3_siniestros"] - out["lag3_siniestros"]
@@ -405,7 +457,7 @@ def fit_with_config(
     )
 
 
-def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list], pd.DataFrame]:
+def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str, float | list], pd.DataFrame]:
     df = preprocesar_features(df)
     df["anio_objetivo"] = pd.to_datetime(df["periodo_objetivo"]).dt.year
 
@@ -437,21 +489,20 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
     eval_year = int(df["anio_objetivo"].max())
     val_year = eval_year - 1
 
-    train = df[df["anio_objetivo"] < eval_year].copy()
-    test = df[df["anio_objetivo"] == eval_year].copy()
-
-    if train.empty:
+    if not (df["anio_objetivo"] < eval_year).any():
         raise RuntimeError("No hay filas de entrenamiento para Fase 3.")
-    if test.empty:
-        raise RuntimeError(f"No hay filas de validacion para anio objetivo {eval_year}.")
 
-    train_tune = train[train["anio_objetivo"] < val_year].copy()
-    val_tune = train[train["anio_objetivo"] == val_year].copy()
+    # Mismas filas y orden que filtrar desde train; se arman antes que train/test
+    # para no tener las cuatro particiones en memoria a la vez.
+    train_tune = df[df["anio_objetivo"] < val_year].copy()
+    val_tune = df[df["anio_objetivo"] == val_year].copy()
 
     if train_tune.empty or val_tune.empty:
+        train = df[df["anio_objetivo"] < eval_year].copy()
         train_tune = train.sample(frac=0.8, random_state=42)
         val_tune = train.drop(train_tune.index)
         val_year = int(pd.to_datetime(val_tune["periodo_objetivo"]).dt.year.mode().iloc[0])
+        del train
 
     best = seleccionar_mejor_config(
         train_tune,
@@ -459,6 +510,15 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
         feature_cols_num,
         feature_cols_cat,
     )
+    best["model"] = None
+    del train_tune, val_tune
+    gc.collect()
+    print(f"[Fase3] Configuracion elegida: {best['mode']} / {best['scenario']} / {best['params']}", flush=True)
+
+    train = df[df["anio_objetivo"] < eval_year].copy()
+    test = df[df["anio_objetivo"] == eval_year].copy()
+    if test.empty:
+        raise RuntimeError(f"No hay filas de validacion para anio objetivo {eval_year}.")
 
     model_eval, pred_test = fit_with_config(
         train,
@@ -480,6 +540,9 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
     baseline = test["lag1_siniestros"].astype(float).to_numpy()
     mae_baseline = float(mean_absolute_error(y_test, baseline))
     rmse_baseline = float(root_mean_squared_error(y_test, baseline))
+    n_train, n_test = len(train), len(test)
+    del train, test, baseline, pred_test
+    gc.collect()
 
     model_full, pred_full = fit_with_config(
         df,
@@ -548,8 +611,8 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
         "mejora_rmse_vs_baseline_pct": ((rmse_baseline - rmse_model) / rmse_baseline * 100.0)
         if rmse_baseline > 0
         else 0.0,
-        "n_train": float(len(train)),
-        "n_test_eval": float(len(test)),
+        "n_train": float(n_train),
+        "n_test_eval": float(n_test),
         "n_total": float(len(df)),
         "val_capture_top10_mean": float(best["cap10_mean"]),
         "val_capture_top10_min": float(best["cap10_min"]),
@@ -557,11 +620,13 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
         "val_rmse": float(best["rmse"]),
         "capture_top10_by_periodo_franja_eval": cap10_table_eval.sort_values(
             ["periodo_objetivo", "tipo_dia", "franja_horaria"]
-        ).to_dict(orient="records"),
+        )
+        .assign(periodo_objetivo=lambda t: pd.to_datetime(t["periodo_objetivo"]).dt.strftime("%Y-%m-%d"))
+        .to_dict(orient="records"),
     }
 
     model_bundle = {
-        "version": "fase3_ml_rm_v3",
+        "version": f"fase3_ml_rm_{version}",
         "feature_cols_num": feature_cols_num,
         "feature_cols_cat": feature_cols_cat,
         "selected_mode": best["mode"],
@@ -574,13 +639,13 @@ def entrenar_y_predecir(df: pd.DataFrame) -> tuple[dict, dict[str, float | list]
     return model_bundle, metrics, out
 
 
-def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
+def publicar_score(conn: psycopg.Connection, out: pd.DataFrame, tabla: str, version: str) -> None:
     with conn.cursor() as cur:
         cur.execute("SET statement_timeout = '120s'")
-        cur.execute("DROP TABLE IF EXISTS indice_dinamico_tramo_mes_rm")
+        cur.execute(f"DROP TABLE IF EXISTS {tabla}")
         cur.execute(
-            """
-            CREATE TABLE indice_dinamico_tramo_mes_rm (
+            f"""
+            CREATE TABLE {tabla} (
               periodo date NOT NULL,
               periodo_objetivo date NOT NULL,
               tramo_id bigint NOT NULL,
@@ -604,8 +669,8 @@ def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
         )
 
         with cur.copy(
-            """
-            COPY indice_dinamico_tramo_mes_rm (
+            f"""
+            COPY {tabla} (
               periodo,
               periodo_objetivo,
               tramo_id,
@@ -628,8 +693,8 @@ def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
             for row in out.itertuples(index=False):
                 copy.write_row(
                     (
-                        row.periodo,
-                        row.periodo_objetivo,
+                        row.periodo.date(),
+                        row.periodo_objetivo.date(),
                         int(row.tramo_id),
                         int(row.osm_way_id) if pd.notna(row.osm_way_id) else None,
                         row.highway,
@@ -643,49 +708,57 @@ def publicar_score(conn: psycopg.Connection, out: pd.DataFrame) -> None:
                         float(row.indice_dinamico_0_100),
                         row.nivel_4,
                         row.nivel_3,
-                        "fase3_ml_rm_v3",
+                        f"fase3_ml_rm_{version}",
                     )
                 )
 
-        cur.execute(
-            "CREATE INDEX idx_indice_din_periodo ON indice_dinamico_tramo_mes_rm (periodo_objetivo)"
-        )
-        cur.execute(
-            "CREATE INDEX idx_indice_din_nivel ON indice_dinamico_tramo_mes_rm (nivel_4)"
-        )
-        cur.execute(
-            "CREATE INDEX idx_indice_din_tramo ON indice_dinamico_tramo_mes_rm (tramo_id)"
-        )
-        cur.execute("ANALYZE indice_dinamico_tramo_mes_rm")
+        sufijo = "" if tabla == VERSIONES["v3"]["tabla_score"] else f"_{tabla}"
+        cur.execute(f"CREATE INDEX idx_indice_din_periodo{sufijo} ON {tabla} (periodo_objetivo)")
+        cur.execute(f"CREATE INDEX idx_indice_din_nivel{sufijo} ON {tabla} (nivel_4)")
+        cur.execute(f"CREATE INDEX idx_indice_din_tramo{sufijo} ON {tabla} (tramo_id)")
+        cur.execute(f"ANALYZE {tabla}")
     conn.commit()
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--version",
+        choices=sorted(VERSIONES),
+        default="v3",
+        help="v3: dataset de 018 (solo meses con siniestros). v4: calendario completo de 021.",
+    )
+    args = ap.parse_args()
+    cfg = VERSIONES[args.version]
+    model_path = MODEL_DIR / f"indice_dinamico_{args.version}.joblib"
+
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
     with psycopg.connect(conninfo()) as conn:
-        df = cargar_dataset(conn)
-        model_bundle, metrics, out = entrenar_y_predecir(df)
-        publicar_score(conn, out)
+        df = cargar_dataset(conn, cfg["dataset"])
+        print(f"[Fase3] {args.version}: {len(df):,} filas leidas de {cfg['dataset']}", flush=True)
+        model_bundle, metrics, out = entrenar_y_predecir(df, args.version)
+        publicar_score(conn, out, cfg["tabla_score"], args.version)
 
-    joblib.dump(model_bundle, MODEL_PATH)
+    joblib.dump(model_bundle, model_path)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    metrics_path = REPORT_DIR / f"fase3_ml_metricas_{stamp}.json"
+    metrics_path = REPORT_DIR / f"fase3_ml_metricas_{args.version}_{stamp}.json"
     metrics.update(
         {
-            "modelo": "HGBR(poisson)+ranking_stability_tuning_v3",
-            "dataset_version": "rm_2020_plus_ml_v3",
-            "modelo_path": str(MODEL_PATH.relative_to(ROOT)),
-            "tabla_score": "indice_dinamico_tramo_mes_rm",
+            "modelo": f"HGBR(poisson)+ranking_stability_tuning_{args.version}",
+            "dataset_version": cfg["dataset_version"],
+            "dataset_tabla": cfg["dataset"],
+            "modelo_path": str(model_path.relative_to(ROOT)),
+            "tabla_score": cfg["tabla_score"],
             "generado_en": datetime.now().isoformat(timespec="seconds"),
         }
     )
     metrics_path.write_text(json.dumps(metrics, indent=2, default=str), encoding="utf-8")
 
     print("[Fase3] Entrenamiento y scoring completados")
-    print(f"[Fase3] Modelo: {MODEL_PATH}")
+    print(f"[Fase3] Modelo: {model_path}")
     print(f"[Fase3] Metricas: {metrics_path}")
 
 
