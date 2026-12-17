@@ -49,8 +49,10 @@ curl "http://127.0.0.1:8000/velocidad/limite?lng=-70.648&lat=-33.438"
 ```bash
 cd servidor
 source .venv/bin/activate
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-access-log
 ```
+
+`--no-access-log` evita que las posiciones de los usuarios (van en la URL, p. ej. `/velocidad/limite?lng=...&lat=...`) queden en el registro de acceso.
 
 ```bash
 curl http://127.0.0.1:8000/salud
