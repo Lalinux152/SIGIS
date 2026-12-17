@@ -51,8 +51,8 @@ class RutasRiesgoTest(unittest.TestCase):
         self.assertEqual(rutas[0]["distancia_metros"], 800)
         self.assertEqual(rutas[0]["riesgo"], 0.1)
         etiqueta, subtitulo, detalle = textos(rutas[0])
-        self.assertEqual(etiqueta, "Ruta óptima (segura y rápida)")
-        self.assertEqual(subtitulo, "Menor tiempo y menor exposición")
+        self.assertEqual(etiqueta, "Menor riesgo histórico")
+        self.assertEqual(subtitulo, "También es la más rápida")
         self.assertIn("Sin zonas", detalle)
 
     def test_si_la_mas_segura_no_es_la_mas_corta_muestra_opciones(self):
@@ -122,7 +122,7 @@ class RutasRiesgoTest(unittest.TestCase):
         etiqueta, subtitulo, detalle = textos(
             {"rol": "segura", "zonas_altas": 0, "zonas_medias": 0}
         )
-        self.assertEqual(etiqueta, "Recomendada")
+        self.assertEqual(etiqueta, "Menor riesgo histórico")
         self.assertEqual(subtitulo, "Menor exposición")
         self.assertIn("0 zonas", detalle)
         _, _, directa = textos({"rol": "rapida", "zonas_altas": 2, "zonas_medias": 1})

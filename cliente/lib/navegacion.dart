@@ -13,6 +13,17 @@ const colorMedio = Color(0xFFE39B2B);
 const colorAlto = Color(0xFFD4533E);
 const colorPapel = Color(0xFFF4F7F4);
 
+/// Franjas del índice con un nombre que se entienda. La clave es el código que
+/// usa la API («06_11»); en el piloto ese código no se entendía en pantalla.
+const franjasHorarias = {
+  '06_11': 'Mañana · 06:00 a 11:59',
+  '12_17': 'Tarde · 12:00 a 17:59',
+  '18_21': 'Noche · 18:00 a 21:59',
+  '22_05': 'Madrugada · 22:00 a 05:59',
+};
+
+String textoFranja(String codigo) => franjasHorarias[codigo] ?? codigo;
+
 class PasoNav {
   const PasoNav({
     required this.instruccion,
@@ -268,6 +279,27 @@ class AlertaZonaRiesgo {
   final int indiceTramo;
   final double distanciaMetros;
 }
+
+// Textos de la alerta de zona. Banner, notificación y voz dicen lo mismo, con
+// tuteo y sin imperativos alarmistas: en el piloto, «Entrá… Circulá con máxima
+// precaución» se leyó como peligro inminente.
+String tituloAlertaRiesgo(String nivel) => nivel == 'alto'
+    ? 'Tramo de alto riesgo histórico'
+    : 'Tramo de riesgo medio histórico';
+
+String mensajeAlertaRiesgo(String nivel) => nivel == 'alto'
+    ? 'Te acercas a un tramo de alto riesgo histórico. Mantén la atención.'
+    : 'Te acercas a un tramo de riesgo medio histórico. Mantén la atención.';
+
+/// Explica qué significa el aviso, para que no se lea como un peligro de ahora.
+const explicacionAlertaRiesgo =
+    'Aquí han ocurrido más siniestros que en otras calles. No es un peligro de este momento.';
+
+/// Texto de la alerta de velocidad («Superaste» sonaba a reto en el piloto).
+const tituloAlertaVelocidad = 'Vas sobre el límite';
+
+String mensajeAlertaVelocidad(int kmh, String calle, int limiteKmh) =>
+    'Vas a $kmh km/h y el límite en $calle es $limiteKmh km/h.';
 
 /// Zona de riesgo (medio/alto) más cercana al usuario.
 /// El radio de alto es mayor para destacarlo antes que el medio.
@@ -633,7 +665,7 @@ class BannerManiobra extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        recalculando ? 'Recalculando ruta…' : paso.instruccion,
+                        recalculando ? 'Calculando una ruta nueva…' : paso.instruccion,
                         style: const TextStyle(color: Colors.white, fontSize: 16),
                       ),
                       if (!recalculando && paso.calle.isNotEmpty)
@@ -665,15 +697,22 @@ class BannerManiobra extends StatelessWidget {
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Text(
-                      alto
-                          ? 'Zona de alto riesgo cerca'
-                          : 'Zona de riesgo medio cerca',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: alto ? 15 : 13,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          tituloAlertaRiesgo(alertaRiesgo!.nivel),
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: alto ? 16 : 15,
+                          ),
+                        ),
+                        const Text(
+                          explicacionAlertaRiesgo,
+                          style: TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                      ],
                     ),
                   ),
                 ],
@@ -792,7 +831,7 @@ class HojaRuta extends StatelessWidget {
           Text(error!, style: const TextStyle(color: colorAlto))
         else
           SizedBox(
-            height: 156,
+            height: 168,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: opciones.length,
@@ -810,15 +849,11 @@ class HojaRuta extends StatelessWidget {
         if (!cargando && error == null && elegida != null) ...[
           const SizedBox(height: 8),
           Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
-          if (elegida.rol != 'red') ...[
-            const SizedBox(height: 4),
-            Text(
-              'Calculado con el índice histórico de riesgo para este día y franja horaria. El riesgo puede cambiar; ninguna ruta lo elimina',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: const Color(0xFF6B675F)),
-            ),
-          ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
+          AvisoLimiteRiesgo(
+            texto: elegida.rol == 'red' ? avisoSinRiesgoBus : avisoRiesgoRuta,
+          ),
+          const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
             child: FilledButton.icon(
@@ -864,7 +899,9 @@ class HojaRuta extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Text(
-          recalculando ? 'Recalculando por desvío…' : elegida.subtitulo,
+          recalculando
+              ? 'Te saliste de la ruta. Calculando una nueva…'
+              : elegida.subtitulo,
           style: TextStyle(color: recalculando ? colorMedio : colorSigis),
         ),
         if (elegida.zonasAltas > 0) ...[
@@ -897,6 +934,103 @@ class HojaRuta extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// Va pegada al botón «Iniciar ruta», con letra legible y contraste alto: en el
+/// piloto, en letra chica y gris casi nadie la vio.
+const avisoRiesgoRuta =
+    'Esta ruta pasa por menos tramos donde hubo siniestros entre 2022 y 2025. '
+    'No es una ruta sin riesgo: ninguna ruta elimina el riesgo.';
+
+const avisoSinRiesgoBus =
+    'El recorrido en bus no incluye riesgo: SIGIS solo calcula el riesgo '
+    'histórico para auto y a pie. Que no aparezca no significa que sea más seguro.';
+
+class AvisoLimiteRiesgo extends StatelessWidget {
+  const AvisoLimiteRiesgo({super.key, required this.texto});
+
+  final String texto;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4E0),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colorMedio),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline, size: 20, color: Color(0xFF8A5A00)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              texto,
+              style: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF3D2A00),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Aviso de velocidad dentro de la app, además de la notificación del sistema.
+class AvisoVelocidad extends StatelessWidget {
+  const AvisoVelocidad({super.key, required this.mensaje, this.onCerrar});
+
+  final String mensaje;
+  final VoidCallback? onCerrar;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: colorMedio,
+      borderRadius: BorderRadius.circular(14),
+      elevation: 4,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 4, 10),
+        child: Row(
+          children: [
+            const Icon(Icons.speed, color: Colors.white, size: 26),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    tituloAlertaVelocidad,
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
+                    ),
+                  ),
+                  Text(
+                    mensaje,
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                ],
+              ),
+            ),
+            if (onCerrar != null)
+              IconButton(
+                tooltip: 'Cerrar aviso',
+                onPressed: onCerrar,
+                icon: const Icon(Icons.close, color: Colors.white),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -956,11 +1090,11 @@ class _TarjetaOpcion extends StatelessWidget {
                     Expanded(
                       child: Text(
                         opcion.etiqueta.toUpperCase(),
-                        maxLines: 3,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: activa ? colorSigis : const Color(0xFF6B675F),
-                          fontSize: 11,
+                          color: activa ? colorSigis : const Color(0xFF4A4740),
+                          fontSize: 13,
                           fontWeight: FontWeight.w700,
                           letterSpacing: 0.4,
                           height: 1.2,
@@ -989,7 +1123,7 @@ class _TarjetaOpcion extends StatelessWidget {
                   opcion.subtitulo,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12),
+                  style: const TextStyle(fontSize: 14),
                 ),
               ],
             ),
@@ -1114,7 +1248,7 @@ class _Perfil extends StatelessWidget {
   static const _modos = [
     _ModoViaje('pie', Icons.directions_walk, 'A pie'),
     _ModoViaje('auto', Icons.directions_car, 'En auto'),
-    _ModoViaje('red', Icons.directions_subway, 'Autobús'),
+    _ModoViaje('red', Icons.directions_bus, 'Bus (Red)'),
   ];
 
   @override

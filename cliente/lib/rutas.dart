@@ -488,7 +488,7 @@ Future<Ruta> _pedirRed({
     final cuerpo = _decodificar(respuesta.body);
     if (respuesta.statusCode == 404) {
       throw FalloLugar(
-        'La API todavía no calcula buses RED. Reiniciá el servidor.',
+        'La API todavía no calcula buses RED. Reinicia el servidor.',
       );
     }
     if (respuesta.statusCode != 200 && cuerpo is! Map) {

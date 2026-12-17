@@ -45,7 +45,7 @@ void main() {
 
     await tester.tap(find.text('En auto'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Autobús'));
+    await tester.tap(find.text('Bus (Red)'));
     await tester.pumpAndSettle();
     expect(elegido, 'red');
   });

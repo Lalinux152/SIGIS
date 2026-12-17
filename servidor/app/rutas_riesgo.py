@@ -282,6 +282,12 @@ def asignar_roles(rutas: list[dict]) -> list[dict]:
     return sorted((ruta for ruta in rutas if ruta.get("rol")), key=lambda ruta: orden[ruta["rol"]])
 
 
+# Un solo nombre para la ruta de menor riesgo, sea o no la más rápida. En el
+# piloto, «Recomendada» y «Ruta óptima (segura y rápida)» parecían cosas
+# distintas, y «segura» daba a entender que no había riesgo.
+ETIQUETA_MENOR_RIESGO = "Menor riesgo histórico"
+
+
 def textos(ruta: dict) -> tuple[str, str, str]:
     rol = ruta.get("rol")
     altas = int(ruta.get("zonas_altas") or 0)
@@ -291,7 +297,7 @@ def textos(ruta: dict) -> tuple[str, str, str]:
             detalle = "Sin zonas de riesgo en el trayecto"
         else:
             detalle = f"La más corta y la de menor riesgo · {altas} alta, {medias} media"
-        return "Ruta óptima (segura y rápida)", "Menor tiempo y menor exposición", detalle
+        return ETIQUETA_MENOR_RIESGO, "También es la más rápida", detalle
     if rol == "rapida":
         detalle = (
             "Sin zonas de riesgo alto"
@@ -311,7 +317,7 @@ def textos(ruta: dict) -> tuple[str, str, str]:
         detalle = f"Sin zonas altas · cruza {medias} media"
     else:
         detalle = f"La de menor riesgo · {altas} zona alta"
-    return "Recomendada", "Menor exposición", detalle
+    return ETIQUETA_MENOR_RIESGO, "Menor exposición", detalle
 
 
 def _normalizar(valor: float, valores: list[float]) -> float:

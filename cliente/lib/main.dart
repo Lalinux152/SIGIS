@@ -280,6 +280,13 @@ class SigisApp extends StatelessWidget {
           brightness: Brightness.light,
         ),
         scaffoldBackgroundColor: const Color(0xFFF4F7F4),
+        // Letra mínima más grande: en el piloto un adulto mayor tuvo que
+        // acercar el teléfono para leer el panel. El tamaño de letra que la
+        // persona elige en el sistema se sigue respetando encima de esto.
+        textTheme: const TextTheme(
+          bodySmall: TextStyle(fontSize: 14),
+          labelSmall: TextStyle(fontSize: 13),
+        ),
         useMaterial3: true,
       ),
       home: ConexionPage(autocomprobar: autocomprobar),
@@ -382,6 +389,10 @@ class _ConexionPageState extends State<ConexionPage>
   bool _panelInferiorAbierto = true;
   bool _excesoVelocidad = false;
   bool _avisosSistema = false;
+
+  /// Aviso de velocidad visible dentro de la app. En el piloto la notificación
+  /// del sistema aparecía arriba y se iba sin que la vieran.
+  String? _avisoVelocidad;
   MuestraGps? _muestraPrevia;
   StreamSubscription<geo.Position>? _vigilanciaSub;
   int _pedidoVelocidad = 0;
@@ -392,7 +403,6 @@ class _ConexionPageState extends State<ConexionPage>
   DateTime? _ultimoRecalculo;
   AlertaZonaRiesgo? _alertaRiesgoVista;
   int? _ultimoTramoRiesgoAvisado;
-  DateTime? _ultimoAvisoRiesgo;
   int _pasoAnunciado = -1;
   final Set<String> _avisosProximidadPaso = {};
 
@@ -540,7 +550,7 @@ class _ConexionPageState extends State<ConexionPage>
         intervalDuration: const Duration(seconds: 60),
         foregroundNotificationConfig: const geo.ForegroundNotificationConfig(
           notificationTitle: 'SIGIS vigila la velocidad',
-          notificationText: 'Calcula una vez por minuto si superás el límite en la Región Metropolitana.',
+          notificationText: 'Revisa una vez por minuto si vas sobre el límite en la Región Metropolitana.',
           notificationChannelName: 'Vigilancia de velocidad',
           enableWakeLock: true,
           setOngoing: true,
@@ -577,6 +587,9 @@ class _ConexionPageState extends State<ConexionPage>
 
   void _registrarExceso(bool exceso) {
     _excesoVelocidad = exceso;
+    if (!exceso && _avisoVelocidad != null && mounted) {
+      setState(() => _avisoVelocidad = null);
+    }
   }
 
   Future<void> _cerrarAlertaVelocidad() async {
@@ -699,11 +712,12 @@ class _ConexionPageState extends State<ConexionPage>
           ? 'esta calle'
           : limite.calle!;
       if (exceso) {
-        final titulo = 'Superaste el límite';
         final mensaje =
-            'Vas a ${kmh.round()} km/h y el límite en $calle es ${limite.limiteKmh} km/h.';
+            mensajeAlertaVelocidad(kmh.round(), calle, limite.limiteKmh!);
+        final yaAvisado = _excesoVelocidad;
+        setState(() => _avisoVelocidad = mensaje);
         final publicado = await publicarAlertaVelocidad(
-          titulo: titulo,
+          titulo: tituloAlertaVelocidad,
           cuerpo: mensaje,
         );
         if (!mounted || pedido != _pedidoVelocidad || !_vigilar) {
@@ -713,6 +727,14 @@ class _ConexionPageState extends State<ConexionPage>
           _avisosSistema = true;
         }
         _registrarExceso(true);
+        // Por voz solo al pasar el límite, no en cada minuto que siga sobre él.
+        if (!yaAvisado && _navegando) {
+          await _voz.decir(
+            '$tituloAlertaVelocidad. $mensaje',
+            forzar: true,
+            aviso: true,
+          );
+        }
         return;
       }
       await _cerrarAlertaVelocidad();
@@ -2135,7 +2157,10 @@ class _ConexionPageState extends State<ConexionPage>
       _lecturasFueraRuta = 0;
       _ultimoRecalculo = DateTime.now();
     });
-    await _voz.decir('Te desviaste. Recalculando la ruta.', forzar: true);
+    await _voz.decir(
+      'Te saliste de la ruta. Estoy calculando una ruta nueva.',
+      forzar: true,
+    );
     await _elegirApi();
     try {
       final uri = Uri.parse('$_apiBase/rutas/opciones').replace(
@@ -2180,13 +2205,39 @@ class _ConexionPageState extends State<ConexionPage>
       });
       await retirarAlertaRiesgo();
       await _dibujarRutas();
+      // En el piloto no quedaba claro si la ruta era otra ni cuánto tardaba:
+      // se confirma en pantalla y por voz, después de la maniobra.
+      final nueva = _opcionElegida;
+      final resumen = nueva == null
+          ? 'Ruta nueva lista.'
+          : 'Ruta nueva lista: llegas en ${textoDuracion(nueva.duracionSegundos)}.';
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(resumen, style: const TextStyle(fontSize: 16)),
+              duration: const Duration(seconds: 5),
+            ),
+          );
+      }
       await _anunciarPasoActual(forzar: true);
+      await _voz.decir(
+        nueva == null
+            ? resumen
+            : 'Ruta nueva lista. Llegas en ${duracionHablada(nueva.duracionSegundos)}.',
+        forzar: true,
+        aviso: true,
+      );
     } catch (_) {
       if (!mounted) {
         return;
       }
       setState(() => _recalculando = false);
-      await _voz.decir('No pude recalcular la ruta.', forzar: true);
+      await _voz.decir(
+        'No pude calcular una ruta nueva. Sigue las indicaciones de la calle.',
+        forzar: true,
+      );
     }
   }
 
@@ -2210,34 +2261,19 @@ class _ConexionPageState extends State<ConexionPage>
         _alertaRiesgoVista?.nivel != zona.nivel) {
       setState(() => _alertaRiesgoVista = zona);
     }
-    final ahora = DateTime.now();
-    final mismoTramo = _ultimoTramoRiesgoAvisado == zona.indiceTramo;
-    final espera = zona.nivel == 'alto'
-        ? const Duration(seconds: 40)
-        : const Duration(seconds: 90);
-    if (mismoTramo &&
-        _ultimoAvisoRiesgo != null &&
-        ahora.difference(_ultimoAvisoRiesgo!) < espera) {
+    // Un solo aviso por tramo: en el piloto, repetirlo a los 40 s en el mismo
+    // tramo molestó y aumentó la tensión.
+    if (_ultimoTramoRiesgoAvisado == zona.indiceTramo) {
       return;
     }
     _ultimoTramoRiesgoAvisado = zona.indiceTramo;
-    _ultimoAvisoRiesgo = ahora;
-    final alto = zona.nivel == 'alto';
-    final titulo = alto ? 'Zona de alto riesgo' : 'Zona de riesgo medio';
-    final cuerpo = alto
-        ? 'Entrá a un tramo de alto riesgo. Circulá con máxima precaución.'
-        : 'Te acercás a un tramo de riesgo medio. Prestá atención.';
+    final mensaje = mensajeAlertaRiesgo(zona.nivel);
     await publicarAlertaRiesgo(
       nivel: zona.nivel,
-      titulo: titulo,
-      cuerpo: cuerpo,
+      titulo: tituloAlertaRiesgo(zona.nivel),
+      cuerpo: mensaje,
     );
-    await _voz.decir(
-      alto
-          ? 'Atención. Zona de alto riesgo adelante.'
-          : 'Zona de riesgo medio adelante.',
-      forzar: true,
-    );
+    await _voz.decir(mensaje, forzar: true, aviso: true);
   }
 
   Future<void> _actualizarCamaraNavegacion(geo.Position posicion) async {
@@ -2365,8 +2401,8 @@ class _ConexionPageState extends State<ConexionPage>
 
   Widget _sinMapa() {
     final texto = accessToken.isEmpty
-        ? 'La API se puede probar igual. Para ver el mapa mundi, ejecutá la app con --dart-define=ACCESS_TOKEN y tu token público.'
-        : 'El token de Mapbox parece de ejemplo o inválido. Reemplazá ACCESS_TOKEN por uno real (pk...) y relanza flutter run.';
+        ? 'La API se puede probar igual. Para ver el mapa mundi, ejecuta la app con --dart-define=ACCESS_TOKEN y tu token público.'
+        : 'El token de Mapbox parece de ejemplo o inválido. Reemplaza ACCESS_TOKEN por uno real (pk...) y relanza flutter run.';
     return SafeArea(
       child: Column(
         children: [
@@ -2433,6 +2469,13 @@ class _ConexionPageState extends State<ConexionPage>
                         editandoOrigen: _buscandoOrigen,
                         origenEsUbicacion: _origenSigueSiendoGps,
                       ),
+                if (_avisoVelocidad != null) ...[
+                  const SizedBox(height: 8),
+                  AvisoVelocidad(
+                    mensaje: _avisoVelocidad!,
+                    onCerrar: () => setState(() => _avisoVelocidad = null),
+                  ),
+                ],
                 if (mostrarZona) ...[
                   const SizedBox(height: 8),
                   _panelZonaCompacto(),
@@ -2699,7 +2742,7 @@ class _ConexionPageState extends State<ConexionPage>
         ? (_errorIndice ??
               (_indiceTotal == null
                   ? 'Cargando riesgo de tramos...'
-                  : '${_miles(_indiceTotal!)} tramos en ventana. ${_miles(_indiceDevueltos ?? 0)} tramos consultados en esta vista.'))
+                  : 'Riesgo de ${_miles(_indiceDevueltos ?? 0)} tramos en esta vista · ${textoFranja(_franjaIndice)}.'))
         : (_errorMarcas ??
               (marcas == null
                   ? 'Cargando siniestros cercanos...'
@@ -2708,7 +2751,7 @@ class _ConexionPageState extends State<ConexionPage>
                             ? '${_miles(marcas.total)} siniestros en la base. ${_miles(marcas.devueltos)} zonas visibles en esta área.'
                             : '${_miles(marcas.devueltos)} siniestros marcados en esta vista.')));
     final ayuda = _modoIndice
-        ? 'Estás viendo riesgo por tramos y horario.'
+        ? 'Cada tramo se pinta según su riesgo histórico (siniestros de 2022 a 2025) para el tipo de día y el horario elegidos.'
         : (marcas == null
               ? null
               : marcas.agrupados
@@ -2793,18 +2836,14 @@ class _ConexionPageState extends State<ConexionPage>
                   children: [
                     Chip(
                       label: Text(
-                        'Prom ${(resumenIndice.promedio * 100).toStringAsFixed(1)}',
+                        'Tramos de riesgo muy alto: ${_miles(resumenIndice.muyAlto)}',
                       ),
                     ),
                     Chip(
                       label: Text(
-                        'Max ${(resumenIndice.maximo * 100).toStringAsFixed(1)}',
+                        'Tramos de riesgo alto: ${_miles(resumenIndice.alto)}',
                       ),
                     ),
-                    Chip(
-                      label: Text('Muy alto ${_miles(resumenIndice.muyAlto)}'),
-                    ),
-                    Chip(label: Text('Alto ${_miles(resumenIndice.alto)}')),
                   ],
                 ),
               ],
@@ -2910,7 +2949,7 @@ class _ConexionPageState extends State<ConexionPage>
                 children: [
                   FilterChip(
                     label: Text(
-                      _modoIndice ? 'Modo indice' : 'Modo siniestros',
+                      _modoIndice ? 'Modo índice' : 'Modo siniestros',
                     ),
                     selected: _modoIndice,
                     onSelected: (activo) {
@@ -2929,7 +2968,7 @@ class _ConexionPageState extends State<ConexionPage>
                   if (_modoIndice)
                     ChoiceChip(
                       label: Text(
-                        _tipoDiaIndice == 'laboral' ? 'Laboral' : 'Fin semana',
+                        _tipoDiaIndice == 'laboral' ? 'Día laboral' : 'Fin de semana',
                       ),
                       selected: true,
                       onSelected: (_) {
@@ -2952,33 +2991,21 @@ class _ConexionPageState extends State<ConexionPage>
                         _cargarIndice();
                         _cargarResumenIndice();
                       },
-                      itemBuilder: (context) => const [
-                        PopupMenuItem(
-                          value: '06_11',
-                          child: Text('Franja 06_11 (manana)'),
-                        ),
-                        PopupMenuItem(
-                          value: '12_17',
-                          child: Text('Franja 12_17 (tarde)'),
-                        ),
-                        PopupMenuItem(
-                          value: '18_21',
-                          child: Text('Franja 18_21 (noche)'),
-                        ),
-                        PopupMenuItem(
-                          value: '22_05',
-                          child: Text('Franja 22_05 (madrugada)'),
-                        ),
+                      itemBuilder: (context) => [
+                        for (final franja in franjasHorarias.entries)
+                          PopupMenuItem(
+                            value: franja.key,
+                            child: Text(franja.value),
+                          ),
                       ],
-                      child: Chip(label: Text('Franja $_franjaIndice')),
+                      child: Chip(
+                        avatar: const Icon(Icons.schedule, size: 18),
+                        label: Text(textoFranja(_franjaIndice)),
+                      ),
                     ),
-                  OutlinedButton(
-                    onPressed: () => _volar(0, 15, 1.1),
-                    child: const Text('Mapa mundi'),
-                  ),
                   FilledButton(
                     onPressed: () => _volar(-70.67, -33.45, 10.2),
-                    child: Text(_modoIndice ? 'Ver RM' : 'Ver siniestros'),
+                    child: const Text('Ver Región Metropolitana'),
                   ),
                 ],
               ),
@@ -3058,7 +3085,7 @@ class _EstadoConexion extends StatelessWidget {
     final detalle =
         errorRed ??
         salud?.detalle ??
-        'Tocá probar para consultar la base mapa.';
+        'Toca «Reintentar» para volver a conectar con el servidor.';
 
     return Card(
       child: Padding(
@@ -3081,7 +3108,7 @@ class _EstadoConexion extends StatelessWidget {
                 ),
                 TextButton(
                   onPressed: cargando ? null : onProbar,
-                  child: const Text('Probar'),
+                  child: const Text('Reintentar'),
                 ),
               ],
             ),

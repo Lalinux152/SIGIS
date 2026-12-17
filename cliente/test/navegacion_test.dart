@@ -5,6 +5,8 @@ import 'package:sigis/rutas.dart';
 import 'package:sigis/voz_navegacion.dart';
 
 void main() {
+  _pruebasDelPiloto();
+
   test('lee las tres opciones y arma el geojson con el color de riesgo', () {
     final opciones = opcionesDesdeJson({
       'ok': true,
@@ -224,6 +226,7 @@ void main() {
     expect(find.text('Bajo'), findsOneWidget);
     expect(find.text('Alto'), findsOneWidget);
     expect(find.text('Iniciar ruta · 18 min'), findsOneWidget);
+    expect(find.text(avisoRiesgoRuta), findsOneWidget);
   });
 
   testWidgets('el banner avisa la zona de alto riesgo al recalcular', (
@@ -253,8 +256,9 @@ void main() {
     );
 
     expect(find.text('80 m'), findsOneWidget);
-    expect(find.text('Recalculando ruta…'), findsOneWidget);
-    expect(find.text('Zona de alto riesgo cerca'), findsOneWidget);
+    expect(find.text('Calculando una ruta nueva…'), findsOneWidget);
+    expect(find.text('Tramo de alto riesgo histórico'), findsOneWidget);
+    expect(find.text(explicacionAlertaRiesgo), findsOneWidget);
     expect(find.text('Calle 1'), findsNothing);
   });
 
@@ -286,10 +290,114 @@ void main() {
       ),
     );
 
-    expect(find.text('Recalculando por desvío…'), findsOneWidget);
+    expect(
+      find.text('Te saliste de la ruta. Calculando una nueva…'),
+      findsOneWidget,
+    );
     expect(find.byTooltip('Silenciar voz'), findsOneWidget);
     await tester.tap(find.byTooltip('Silenciar voz'));
     expect(silenciada, isTrue);
+  });
+}
+
+void _pruebasDelPiloto() {
+  test('las alertas de zona usan tuteo y no dicen «máxima precaución»', () {
+    for (final nivel in ['alto', 'medio']) {
+      final texto = '${tituloAlertaRiesgo(nivel)} ${mensajeAlertaRiesgo(nivel)}';
+      expect(texto, isNot(contains('Entrá')));
+      expect(texto, isNot(contains('Circulá')));
+      expect(texto, isNot(contains('acercás')));
+      expect(texto, isNot(contains('máxima precaución')));
+      expect(mensajeAlertaRiesgo(nivel), startsWith('Te acercas'));
+    }
+    expect(mensajeAlertaRiesgo('alto'), contains('alto riesgo histórico'));
+    expect(mensajeAlertaRiesgo('medio'), contains('riesgo medio histórico'));
+  });
+
+  test('la alerta de velocidad dice «Vas sobre el límite»', () {
+    expect(tituloAlertaVelocidad, 'Vas sobre el límite');
+    expect(
+      mensajeAlertaVelocidad(62, 'Av. Grecia', 50),
+      'Vas a 62 km/h y el límite en Av. Grecia es 50 km/h.',
+    );
+  });
+
+  test('las franjas se muestran con horas, no con el código', () {
+    expect(textoFranja('06_11'), 'Mañana · 06:00 a 11:59');
+    expect(textoFranja('22_05'), 'Madrugada · 22:00 a 05:59');
+    expect(franjasHorarias.keys, ['06_11', '12_17', '18_21', '22_05']);
+    for (final texto in franjasHorarias.values) {
+      expect(texto, isNot(contains('_')));
+    }
+    expect(textoFranja('otra'), 'otra');
+  });
+
+  test('un aviso de voz espera a que termine la maniobra', () {
+    final ahora = DateTime(2026, 12, 17, 10);
+    expect(esperaParaAviso(null, ahora), Duration.zero);
+    expect(
+      esperaParaAviso(ahora.subtract(const Duration(seconds: 1)), ahora),
+      Duration.zero,
+    );
+    expect(
+      esperaParaAviso(ahora.add(const Duration(seconds: 3)), ahora),
+      const Duration(seconds: 3),
+    );
+    expect(
+      duracionEstimada('Gira a la derecha en doscientos metros.') >
+          const Duration(seconds: 2),
+      isTrue,
+    );
+  });
+
+  test('la duración se lee en palabras completas', () {
+    expect(duracionHablada(60), '1 minuto');
+    expect(duracionHablada(24 * 60), '24 minutos');
+    expect(duracionHablada(60 * 60), '1 hora');
+    expect(duracionHablada(125 * 60), '2 horas y 5 minutos');
+  });
+
+  testWidgets('en bus la hoja avisa que no se calcula el riesgo', (
+    tester,
+  ) async {
+    final opciones = opcionesDesdeJson({
+      'ok': true,
+      'opciones': [_opcion('red', 'Bus', 'Recorrido RED', 1500, 'bajo')],
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HojaRuta(
+            opciones: opciones,
+            seleccion: 0,
+            navegando: false,
+            cargando: false,
+            onElegir: (_) {},
+            onIniciar: () {},
+            onSalir: () {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text(avisoSinRiesgoBus), findsOneWidget);
+    expect(find.text(avisoRiesgoRuta), findsNothing);
+  });
+
+  testWidgets('el aviso de velocidad se ve dentro de la app', (tester) async {
+    var cerrado = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AvisoVelocidad(
+            mensaje: mensajeAlertaVelocidad(62, 'esta calle', 50),
+            onCerrar: () => cerrado = true,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Vas sobre el límite'), findsOneWidget);
+    await tester.tap(find.byTooltip('Cerrar aviso'));
+    expect(cerrado, isTrue);
   });
 }
 

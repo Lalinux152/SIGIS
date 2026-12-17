@@ -54,7 +54,7 @@ Future<bool> publicarAlertaVelocidad({
         'velocidad_rm',
         'Límite de velocidad',
         channelDescription:
-            'Avisa cuando superás el límite de una calle en la Región Metropolitana.',
+            'Avisa cuando vas sobre el límite de una calle en la Región Metropolitana.',
         importance: Importance.high,
         priority: Priority.high,
         playSound: true,
