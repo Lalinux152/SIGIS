@@ -39,6 +39,7 @@ dependencies:
   geolocator: ^14.2.0
   flutter_local_notifications: ^23.1.0
   web: ^1.1.2
+  flutter_tts: ^4.2.5
 
 dev_dependencies:
   flutter_test:

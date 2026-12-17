@@ -189,6 +189,137 @@ double distanciaMetros(double lng1, double lat1, double lng2, double lat2) {
   return 2 * radio * math.asin(math.min(1, math.sqrt(h.toDouble())));
 }
 
+/// Distancia en metros de un punto al segmento más cercano de una polilínea.
+double distanciaAPolilineaMetros(
+  double lng,
+  double lat,
+  List<List<double>> coordenadas,
+) {
+  if (coordenadas.isEmpty) {
+    return double.infinity;
+  }
+  if (coordenadas.length == 1) {
+    return distanciaMetros(lng, lat, coordenadas.first[0], coordenadas.first[1]);
+  }
+  var minima = double.infinity;
+  for (var i = 0; i < coordenadas.length - 1; i++) {
+    final a = coordenadas[i];
+    final b = coordenadas[i + 1];
+    final d = distanciaASegmentoMetros(lng, lat, a[0], a[1], b[0], b[1]);
+    if (d < minima) {
+      minima = d;
+    }
+  }
+  return minima;
+}
+
+double distanciaASegmentoMetros(
+  double lng,
+  double lat,
+  double lng1,
+  double lat1,
+  double lng2,
+  double lat2,
+) {
+  final midLat = ((lat1 + lat2) / 2) * math.pi / 180;
+  final mPerDegLat = 111320.0;
+  final mPerDegLng = 111320.0 * math.cos(midLat);
+  final ax = lng1 * mPerDegLng;
+  final ay = lat1 * mPerDegLat;
+  final bx = lng2 * mPerDegLng;
+  final by = lat2 * mPerDegLat;
+  final px = lng * mPerDegLng;
+  final py = lat * mPerDegLat;
+  final dx = bx - ax;
+  final dy = by - ay;
+  if (dx == 0 && dy == 0) {
+    return distanciaMetros(lng, lat, lng1, lat1);
+  }
+  var t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy);
+  t = t.clamp(0.0, 1.0);
+  final qlng = (ax + t * dx) / mPerDegLng;
+  final qlat = (ay + t * dy) / mPerDegLat;
+  return distanciaMetros(lng, lat, qlng, qlat);
+}
+
+double distanciaARutaMetros(
+  double lng,
+  double lat,
+  List<TramoColor> tramos,
+) {
+  var minima = double.infinity;
+  for (final tramo in tramos) {
+    final d = distanciaAPolilineaMetros(lng, lat, tramo.coordenadas);
+    if (d < minima) {
+      minima = d;
+    }
+  }
+  return minima;
+}
+
+class AlertaZonaRiesgo {
+  const AlertaZonaRiesgo({
+    required this.nivel,
+    required this.indiceTramo,
+    required this.distanciaMetros,
+  });
+
+  final String nivel;
+  final int indiceTramo;
+  final double distanciaMetros;
+}
+
+/// Zona de riesgo (medio/alto) más cercana al usuario.
+/// El radio de alto es mayor para destacarlo antes que el medio.
+AlertaZonaRiesgo? zonaRiesgoCercana(
+  double lng,
+  double lat,
+  List<TramoColor> tramos, {
+  double radioAltoMetros = 120,
+  double radioMedioMetros = 70,
+}) {
+  AlertaZonaRiesgo? mejor;
+  for (var i = 0; i < tramos.length; i++) {
+    final tramo = tramos[i];
+    if (tramo.nivel != 'alto' && tramo.nivel != 'medio') {
+      continue;
+    }
+    final d = distanciaAPolilineaMetros(lng, lat, tramo.coordenadas);
+    final radio = tramo.nivel == 'alto' ? radioAltoMetros : radioMedioMetros;
+    if (d > radio) {
+      continue;
+    }
+    if (mejor == null ||
+        _prioridadRiesgo(tramo.nivel) > _prioridadRiesgo(mejor.nivel) ||
+        (_prioridadRiesgo(tramo.nivel) == _prioridadRiesgo(mejor.nivel) &&
+            d < mejor.distanciaMetros)) {
+      mejor = AlertaZonaRiesgo(
+        nivel: tramo.nivel,
+        indiceTramo: i,
+        distanciaMetros: d,
+      );
+    }
+  }
+  return mejor;
+}
+
+int _prioridadRiesgo(String nivel) {
+  if (nivel == 'alto') {
+    return 2;
+  }
+  if (nivel == 'medio') {
+    return 1;
+  }
+  return 0;
+}
+
+bool fueraDeRuta({
+  required double distanciaMetros,
+  double umbralMetros = 75,
+}) {
+  return distanciaMetros > umbralMetros;
+}
+
 class BarraBusqueda extends StatelessWidget {
   const BarraBusqueda({
     super.key,
@@ -465,49 +596,92 @@ class BannerManiobra extends StatelessWidget {
     super.key,
     required this.paso,
     required this.distancia,
+    this.alertaRiesgo,
+    this.recalculando = false,
   });
 
   final PasoNav paso;
   final String distancia;
+  final AlertaZonaRiesgo? alertaRiesgo;
+  final bool recalculando;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: colorSigis,
-      borderRadius: BorderRadius.circular(18),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-        child: Row(
-          children: [
-            Icon(_icono(paso.instruccion), color: Colors.white, size: 36),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+    final alto = alertaRiesgo?.nivel == 'alto';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Material(
+          color: colorSigis,
+          borderRadius: BorderRadius.circular(18),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+            child: Row(
+              children: [
+                Icon(_icono(paso.instruccion), color: Colors.white, size: 36),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        distancia,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        recalculando ? 'Recalculando ruta…' : paso.instruccion,
+                        style: const TextStyle(color: Colors.white, fontSize: 16),
+                      ),
+                      if (!recalculando && paso.calle.isNotEmpty)
+                        Text(
+                          paso.calle,
+                          style: const TextStyle(color: Color(0xFFD7EFE6)),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (alertaRiesgo != null) ...[
+          const SizedBox(height: 8),
+          Material(
+            color: alto ? colorAlto : colorMedio,
+            borderRadius: BorderRadius.circular(14),
+            elevation: alto ? 6 : 2,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(14, alto ? 12 : 10, 14, alto ? 12 : 10),
+              child: Row(
                 children: [
-                  Text(
-                    distancia,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 28,
-                      fontWeight: FontWeight.w700,
+                  Icon(
+                    alto ? Icons.warning_amber_rounded : Icons.info_outline,
+                    color: Colors.white,
+                    size: alto ? 28 : 22,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      alto
+                          ? 'Zona de alto riesgo cerca'
+                          : 'Zona de riesgo medio cerca',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: alto ? 15 : 13,
+                      ),
                     ),
                   ),
-                  Text(
-                    paso.instruccion,
-                    style: const TextStyle(color: Colors.white, fontSize: 16),
-                  ),
-                  if (paso.calle.isNotEmpty)
-                    Text(
-                      paso.calle,
-                      style: const TextStyle(color: Color(0xFFD7EFE6)),
-                    ),
                 ],
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -526,6 +700,9 @@ class HojaRuta extends StatelessWidget {
     this.llegada,
     this.abierto = true,
     this.onAlternar,
+    this.vozActiva = true,
+    this.onAlternarVoz,
+    this.recalculando = false,
   });
 
   final List<OpcionRuta> opciones;
@@ -539,6 +716,9 @@ class HojaRuta extends StatelessWidget {
   final ValueChanged<int> onElegir;
   final VoidCallback onIniciar;
   final VoidCallback onSalir;
+  final bool vozActiva;
+  final VoidCallback? onAlternarVoz;
+  final bool recalculando;
 
   @override
   Widget build(BuildContext context) {
@@ -683,7 +863,10 @@ class HojaRuta extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 4),
-        Text(elegida.subtitulo, style: const TextStyle(color: colorSigis)),
+        Text(
+          recalculando ? 'Recalculando por desvío…' : elegida.subtitulo,
+          style: TextStyle(color: recalculando ? colorMedio : colorSigis),
+        ),
         if (elegida.zonasAltas > 0) ...[
           const SizedBox(height: 8),
           Text(
@@ -694,6 +877,17 @@ class HojaRuta extends StatelessWidget {
         const SizedBox(height: 12),
         Row(
           children: [
+            if (onAlternarVoz != null) ...[
+              IconButton(
+                tooltip: vozActiva ? 'Silenciar voz' : 'Activar voz',
+                onPressed: onAlternarVoz,
+                icon: Icon(
+                  vozActiva ? Icons.volume_up : Icons.volume_off,
+                  color: colorSigis,
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
             Expanded(
               child: OutlinedButton(
                 onPressed: onSalir,
