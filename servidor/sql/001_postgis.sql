@@ -14,6 +14,9 @@ $$;
 
 GRANT CONNECT ON DATABASE mapa TO sigis;
 GRANT USAGE ON SCHEMA public TO sigis;
+-- Desde PostgreSQL 15, public ya no permite crear tablas a cualquier rol.
+-- Los scripts de carga y de las fases (002 en adelante) crean tablas como sigis.
+GRANT CREATE ON SCHEMA public TO sigis;
 
 CREATE TABLE IF NOT EXISTS puntos (
   id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

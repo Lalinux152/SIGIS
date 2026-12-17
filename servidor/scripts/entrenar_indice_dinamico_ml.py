@@ -119,10 +119,13 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
           y_severidad_next
         FROM {tabla}
     """
-    with tempfile.NamedTemporaryFile(suffix=".csv") as tmp:
+    # Carpeta temporal y no NamedTemporaryFile: en Windows ese archivo no se puede
+    # volver a abrir por nombre mientras sigue abierto.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_csv = os.path.join(tmp_dir, "dataset.csv")
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = 0")
-            with open(tmp.name, "wb") as destino:
+            with open(tmp_csv, "wb") as destino:
                 with cur.copy(f"COPY ({query}) TO STDOUT WITH (FORMAT csv, HEADER true)") as copy:
                     for bloque in copy:
                         destino.write(bloque)
@@ -131,7 +134,7 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
         # Por bloques, para no tener a la vez el CSV completo como texto y el DataFrame.
         bloques = []
         for bloque in pd.read_csv(
-            tmp.name, dtype=dtypes, parse_dates=["periodo", "periodo_objetivo"], chunksize=500_000
+            tmp_csv, dtype=dtypes, parse_dates=["periodo", "periodo_objetivo"], chunksize=500_000
         ):
             enteros = [
                 c for c in bloque.columns
