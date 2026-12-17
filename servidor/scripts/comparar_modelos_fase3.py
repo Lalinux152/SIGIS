@@ -80,7 +80,8 @@ def main() -> None:
 
     with psycopg.connect(ml.conninfo()) as conn:
         anio_eval = conn.execute(
-            f"SELECT EXTRACT(YEAR FROM MAX(periodo_objetivo))::int FROM {TABLA}"
+            f"SELECT EXTRACT(YEAR FROM MAX(periodo_objetivo))::int FROM {TABLA} "
+            "WHERE y_siniestros_next IS NOT NULL"
         ).fetchone()[0]
         # Baselines de historial: ventanas sobre toda la serie, luego se filtra el año evaluado.
         sub = f"""(
@@ -115,6 +116,9 @@ def main() -> None:
     for c in ("tipo_dia", "franja_horaria"):
         extra[c] = extra[c].astype(df[c].dtype)
     df = df.merge(extra, on=["tramo_id", "tipo_dia", "franja_horaria", "periodo"], how="left", validate="1:1")
+    # Orden fijo: el desempate con ruido depende de la posición de cada fila, y el orden
+    # en que PostgreSQL devuelve la tabla cambia al regenerarla.
+    df = df.sort_values(["periodo_objetivo", "tramo_id", "tipo_dia", "franja_horaria"]).reset_index(drop=True)
 
     # Enero del año evaluado se predice desde diciembre anterior: la meta cae en el año evaluado.
     en_dataset = int(df["y_siniestros_next"].sum())

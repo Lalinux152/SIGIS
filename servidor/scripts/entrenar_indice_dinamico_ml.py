@@ -165,9 +165,14 @@ def cargar_dataset(
     tabla: str,
     extra_cols: list[str] | None = None,
     extra_cat: list[str] | None = None,
+    pronostico: bool = False,
 ) -> pd.DataFrame:
     """Lee el dataset con COPY a un CSV temporal: el calendario completo (v4) tiene
-    millones de filas y no cabe en memoria como lista de diccionarios."""
+    millones de filas y no cabe en memoria como lista de diccionarios.
+
+    Por defecto solo trae filas con meta. Con pronostico=True trae solo las del
+    ultimo mes con datos (021 las deja con meta NULL), para predecir el mes siguiente.
+    """
     extra_cols = extra_cols or []
     extra_cat = extra_cat or []
     extra_sql = "".join(f"\n          {c}," for c in extra_cols + extra_cat)
@@ -202,6 +207,7 @@ def cargar_dataset(
           y_siniestros_next,
           y_severidad_next
         FROM {tabla}
+        WHERE y_siniestros_next IS {"NULL" if pronostico else "NOT NULL"}
     """
     # Carpeta temporal y no NamedTemporaryFile: en Windows ese archivo no se puede
     # volver a abrir por nombre mientras sigue abierto.

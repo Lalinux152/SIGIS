@@ -157,7 +157,9 @@ def main() -> None:
     df = ml.preprocesar_features(df)
     df["anio_objetivo"] = pd.to_datetime(df["periodo_objetivo"]).dt.year
     anio_eval = int(df["anio_objetivo"].max())
-    test = df[df["anio_objetivo"] == anio_eval].copy()
+    test = df[df["anio_objetivo"] == anio_eval].sort_values(
+        ["periodo_objetivo", "tramo_id", "tipo_dia", "franja_horaria"]
+    ).copy()  # orden fijo: el desempate no depende del orden de la tabla
     print(f"[Analisis] {args.version}: evaluación {anio_eval}, {len(test):,} filas", flush=True)
 
     # Baseline de historial: acumulado de la serie hasta el periodo (incluido).

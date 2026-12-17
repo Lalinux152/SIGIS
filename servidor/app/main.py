@@ -60,6 +60,26 @@ def _paso(paso: str, detalle: str, **extra: object) -> dict:
     return {"ok": False, "paso": paso, "detalle": detalle, **extra}
 
 
+# Índice que sirven /indice y /indice/resumen.
+#   historico: Fase 1 (indice_tramo_ventana_rm), estático, toda la red.
+#   hibrido:   Fase 1 en toda la red, reordenado por el pronóstico de Fase 3 del
+#              mes siguiente en los tramos con historial (sql/024_indice_hibrido_rm.sql).
+TABLA_INDICE_HISTORICO = "indice_tramo_ventana_rm"
+TABLA_INDICE_HIBRIDO = "indice_hibrido_tramo_ventana_rm"
+FUENTES_INDICE = {"hibrido", "historico"}
+
+
+def _tabla_indice(cur: psycopg.Cursor, fuente: str) -> tuple[str, str]:
+    """Tabla a consultar y fuente efectiva. Si falta la híbrida, usa Fase 1."""
+    if fuente == "hibrido":
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL AS existe", (TABLA_INDICE_HIBRIDO,))
+        fila = cur.fetchone()
+        existe = fila["existe"] if isinstance(fila, dict) else fila[0]
+        if existe:
+            return TABLA_INDICE_HIBRIDO, "hibrido"
+    return TABLA_INDICE_HISTORICO, "historico"
+
+
 def _detalle_postgres(exc: Exception) -> str:
     lineas = [linea.strip() for linea in str(exc).splitlines() if linea.strip()]
     fatal = next((linea for linea in lineas if "FATAL" in linea), lineas[-1] if lineas else str(exc))
@@ -639,11 +659,15 @@ def indice_tramos(
     este: float = 180,
     norte: float = 85,
     limit: int = Query(default=5000, ge=1, le=20000),
+    fuente: str = Query(default="hibrido", description="hibrido (Fase 1 + pronóstico ML) o historico (Fase 1)"),
 ) -> dict:
     """GeoJSON de tramos con indice de riesgo para una ventana temporal."""
     tipo_dia = (tipo_dia or "").strip().lower()
     franja_horaria = (franja_horaria or "").strip().lower()
     nivel = _filtro_comuna(nivel)
+    fuente = (fuente or "").strip().lower()
+    if fuente not in FUENTES_INDICE:
+        return _paso("filtro", "fuente invalida. Usá: hibrido o historico.")
 
     alias_franja = {
         "manana": "06_11",
@@ -687,11 +711,20 @@ def indice_tramos(
     try:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SET statement_timeout = '30s'")
+            tabla, fuente_usada = _tabla_indice(cur, fuente)
+            # Columnas que solo tiene el índice híbrido; con Fase 1 van vacías.
+            extra = (
+                "i.fuente, i.indice_dinamico_0_1, i.periodo_pronostico::text AS periodo_pronostico, "
+                "i.nivel_4_fase1"
+                if fuente_usada == "hibrido"
+                else "'historico'::text AS fuente, NULL::float8 AS indice_dinamico_0_1, "
+                "NULL::text AS periodo_pronostico, i.nivel_4 AS nivel_4_fase1"
+            )
             try:
                 cur.execute(
-                    """
+                    f"""
                     SELECT COUNT(*)::int AS total
-                    FROM indice_tramo_ventana_rm
+                    FROM {tabla}
                     WHERE tipo_dia = %s
                       AND franja_horaria = %s
                       AND (%s::text IS NULL OR nivel_4 = %s OR nivel_3 = %s)
@@ -710,7 +743,7 @@ def indice_tramos(
             features: list[dict] = []
             for caja in cajas:
                 cur.execute(
-                    """
+                    f"""
                     SELECT
                         i.tramo_id,
                         i.osm_way_id,
@@ -723,8 +756,9 @@ def indice_tramos(
                         i.indice_0_100,
                         i.nivel_4,
                         i.nivel_3,
+                        {extra},
                         ST_AsGeoJSON(v.geom)::text AS geom_json
-                    FROM indice_tramo_ventana_rm i
+                    FROM {tabla} i
                     JOIN red_vial_osm_rm_clasificada v
                       ON v.id = i.tramo_id
                     WHERE i.tipo_dia = %s
@@ -768,6 +802,7 @@ def indice_tramos(
                     "franja_horaria": franja_codigo,
                     "nivel": nivel,
                     "limit": limit,
+                    "fuente": fuente_usada,
                 },
                 "total": total,
                 "devueltos": len(features),
@@ -781,10 +816,14 @@ def indice_tramos(
 def indice_resumen(
     tipo_dia: str = Query(default="laboral"),
     franja_horaria: str = Query(default="06_11"),
+    fuente: str = Query(default="hibrido", description="hibrido (Fase 1 + pronóstico ML) o historico (Fase 1)"),
 ) -> dict:
     """Resumen agregado del indice para dashboard."""
     tipo_dia = (tipo_dia or "").strip().lower()
     franja_horaria = (franja_horaria or "").strip().lower()
+    fuente = (fuente or "").strip().lower()
+    if fuente not in FUENTES_INDICE:
+        return _paso("filtro", "fuente invalida. Usá: hibrido o historico.")
 
     alias_franja = {
         "manana": "06_11",
@@ -814,14 +853,15 @@ def indice_resumen(
     try:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SET statement_timeout = '30s'")
+            tabla, fuente_usada = _tabla_indice(cur, fuente)
             try:
                 cur.execute(
-                    """
+                    f"""
                     SELECT COUNT(*)::int AS total,
                            ROUND(AVG(indice_0_1)::numeric, 4) AS promedio,
                            ROUND(percentile_disc(0.5) WITHIN GROUP (ORDER BY indice_0_1)::numeric, 4) AS mediana,
                            ROUND(MAX(indice_0_1)::numeric, 4) AS maximo
-                    FROM indice_tramo_ventana_rm
+                    FROM {tabla}
                     WHERE tipo_dia = %s
                       AND franja_horaria = %s
                     """,
@@ -837,9 +877,9 @@ def indice_resumen(
             base = cur.fetchone()
 
             cur.execute(
-                """
+                f"""
                 SELECT nivel_4, COUNT(*)::int AS n
-                FROM indice_tramo_ventana_rm
+                FROM {tabla}
                 WHERE tipo_dia = %s
                   AND franja_horaria = %s
                 GROUP BY nivel_4
@@ -850,9 +890,9 @@ def indice_resumen(
             por_nivel_4 = cur.fetchall()
 
             cur.execute(
-                """
+                f"""
                 SELECT nivel_3, COUNT(*)::int AS n
-                FROM indice_tramo_ventana_rm
+                FROM {tabla}
                 WHERE tipo_dia = %s
                   AND franja_horaria = %s
                 GROUP BY nivel_3
@@ -863,12 +903,12 @@ def indice_resumen(
             por_nivel_3 = cur.fetchall()
 
             cur.execute(
-                """
+                f"""
                 SELECT clase_via_preliminar,
                        COUNT(*)::int AS tramos,
                        ROUND(AVG(indice_0_1)::numeric, 4) AS indice_promedio,
                        ROUND(MAX(indice_0_1)::numeric, 4) AS indice_maximo
-                FROM indice_tramo_ventana_rm
+                FROM {tabla}
                 WHERE tipo_dia = %s
                   AND franja_horaria = %s
                 GROUP BY clase_via_preliminar
@@ -879,7 +919,7 @@ def indice_resumen(
             por_clase = cur.fetchall()
 
             cur.execute(
-                """
+                f"""
                 SELECT tramo_id,
                        osm_way_id,
                        highway,
@@ -888,7 +928,7 @@ def indice_resumen(
                        indice_0_1,
                        indice_0_100,
                        nivel_4
-                FROM indice_tramo_ventana_rm
+                FROM {tabla}
                 WHERE tipo_dia = %s
                   AND franja_horaria = %s
                 ORDER BY indice_0_1 DESC
@@ -905,6 +945,7 @@ def indice_resumen(
                 "filtros": {
                     "tipo_dia": tipo_dia,
                     "franja_horaria": franja_codigo,
+                    "fuente": fuente_usada,
                 },
                 "base": base,
                 "por_nivel_4": por_nivel_4,

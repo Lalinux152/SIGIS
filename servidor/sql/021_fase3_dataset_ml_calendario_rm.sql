@@ -11,6 +11,11 @@
 -- Mismas variables, ponderación y ventanas que 018. Requiere la tabla
 -- siniestro_tramo_rm_asignacion_ml (creada por 018) e indice_entorno_tramo_rm.
 -- No modifica las tablas de 018 ni indice_dinamico_tramo_mes_rm (v3).
+--
+-- El último mes con datos queda como fila de pronóstico: periodo_objetivo es el mes
+-- siguiente y la meta (y_siniestros_next, y_severidad_next) es NULL. El entrenamiento
+-- y la evaluación la excluyen (cargar_dataset filtra metas NULL); la usa
+-- scripts/publicar_pronostico_fase3.py para predecir el mes que viene.
 
 SET work_mem = '256MB';
 
@@ -121,7 +126,7 @@ lagged AS (
 )
 SELECT
   l.periodo,
-  l.periodo_objetivo,
+  COALESCE(l.periodo_objetivo, (l.periodo + interval '1 month')::date) AS periodo_objetivo,
   l.anio,
   l.mes,
   l.tramo_id,
@@ -158,8 +163,7 @@ SELECT
   'rm_2020_plus_ml_calendario_v4'::text AS version_dataset
 FROM lagged l
 LEFT JOIN indice_entorno_tramo_rm e
-  ON e.tramo_id = l.tramo_id
-WHERE l.periodo_objetivo IS NOT NULL;
+  ON e.tramo_id = l.tramo_id;
 
 CREATE INDEX fase3_tramo_mes_cal_periodo_idx
   ON fase3_tramo_mes_calendario_rm (periodo, periodo_objetivo);

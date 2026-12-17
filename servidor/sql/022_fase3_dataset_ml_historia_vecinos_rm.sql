@@ -39,6 +39,8 @@ CREATE INDEX fase3_vecinos_tramo_idx ON fase3_vecinos_tramo_rm (tramo_id);
 CREATE INDEX fase3_vecinos_vecino_idx ON fase3_vecinos_tramo_rm (vecino_id);
 ANALYZE fase3_vecinos_tramo_rm;
 
+-- La vista de v6 (023) lee esta tabla: se quita aquí y 023 la vuelve a crear.
+DROP VIEW IF EXISTS fase3_tramo_mes_calendario_v6_rm;
 DROP TABLE IF EXISTS fase3_tramo_mes_calendario_v5_rm;
 
 CREATE TABLE fase3_tramo_mes_calendario_v5_rm AS
