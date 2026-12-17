@@ -78,6 +78,35 @@ VERSIONES = {
     },
 }
 
+# v6: v5 + entorno del tramo (023): componentes de 012, elementos de OpenStreetMap
+# a <= 30 m y uso de suelo. Misma busqueda y seleccion que v5.
+ENTORNO_NUM = [
+    "ent_vel_max", "ent_sinuosidad", "ent_nodos", "ent_bidireccional", "ent_puente",
+    "ent_tunel", "ent_enlace_autopista", "ent_jerarquia", "ent_semaforos",
+    "ent_cruces_peatonales", "ent_pare_ceda", "ent_paraderos", "ent_educacion",
+    "ent_comercio", "ent_cruce_ferroviario", "ent_salida_autopista", "ent_semaforos_km",
+    "ent_cruces_peatonales_km", "ent_paraderos_km", "ent_comercio_km",
+]
+VERSIONES["v6"] = {
+    **VERSIONES["v5"],
+    "dataset": "fase3_tramo_mes_calendario_v6_rm",
+    "tabla_score": "indice_dinamico_tramo_mes_calendario_v6_rm",
+    "sql": "sql/023_fase3_entorno_tramo_rm.sql",
+    "dataset_version": "rm_2020_plus_ml_entorno_v6",
+    "extra_num": VERSIONES["v5"]["extra_num"] + ENTORNO_NUM,
+    "extra_cat": ["uso_suelo"],
+}
+# v6_sev: mismas variables que v6, pero la meta es la severidad del mes siguiente
+# (10 fallecidos + 5 graves + 3 menos graves + 1 leves) y la seleccion usa la
+# captura de severidad. Ordena los tramos por severidad esperada.
+VERSIONES["v6_sev"] = {
+    **VERSIONES["v6"],
+    "tabla_score": "indice_dinamico_tramo_mes_calendario_v6_sev_rm",
+    "dataset_version": "rm_2020_plus_ml_entorno_v6_sev",
+    "objetivo": "y_severidad_next",
+    "baseline_lag": "lag1_severidad",
+}
+
 # Valores de v3 y v4, que no definen estas claves.
 GRID_BASE = [
     {"loss": "poisson", "max_depth": 6, "learning_rate": 0.05, "max_iter": 220, "min_samples_leaf": 40},
@@ -88,6 +117,8 @@ GRID_BASE = [
 PESO_POSITIVO_BASE = 2.0
 # main() la activa segun la version (v5); v3 y v4 usan one-hot.
 CATEGORICAS_NATIVAS = False
+# Meta del modelo y de la captura. main() la cambia solo en v6_sev.
+OBJETIVO = "y_siniestros_next"
 
 COLUMNAS_TEXTO = ["highway", "clase_via_preliminar", "tipo_dia", "franja_horaria"]
 COLUMNAS_FLOAT = [
@@ -129,11 +160,17 @@ def conninfo() -> str:
     )
 
 
-def cargar_dataset(conn: psycopg.Connection, tabla: str, extra_cols: list[str] | None = None) -> pd.DataFrame:
+def cargar_dataset(
+    conn: psycopg.Connection,
+    tabla: str,
+    extra_cols: list[str] | None = None,
+    extra_cat: list[str] | None = None,
+) -> pd.DataFrame:
     """Lee el dataset con COPY a un CSV temporal: el calendario completo (v4) tiene
     millones de filas y no cabe en memoria como lista de diccionarios."""
     extra_cols = extra_cols or []
-    extra_sql = "".join(f"\n          {c}," for c in extra_cols)
+    extra_cat = extra_cat or []
+    extra_sql = "".join(f"\n          {c}," for c in extra_cols + extra_cat)
     query = f"""
         SELECT
           periodo,
@@ -176,7 +213,7 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str, extra_cols: list[str] |
                 with cur.copy(f"COPY ({query}) TO STDOUT WITH (FORMAT csv, HEADER true)") as copy:
                     for bloque in copy:
                         destino.write(bloque)
-        dtypes = {c: "category" for c in COLUMNAS_TEXTO}
+        dtypes = {c: "category" for c in COLUMNAS_TEXTO + extra_cat}
         dtypes.update({c: "float64" for c in COLUMNAS_FLOAT + extra_cols})
         # Por bloques, para no tener a la vez el CSV completo como texto y el DataFrame.
         bloques = []
@@ -191,7 +228,7 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str, extra_cols: list[str] |
             bloques.append(bloque)
         df = pd.concat(bloques, ignore_index=True)
         del bloques
-        for c in COLUMNAS_TEXTO:  # las categorias de cada bloque pueden diferir
+        for c in COLUMNAS_TEXTO + extra_cat:  # las categorias de cada bloque pueden diferir
             df[c] = df[c].astype("category")
     if df.empty:
         raise RuntimeError(f"{tabla} no tiene filas. Ejecuta primero el SQL que la crea.")
@@ -243,7 +280,7 @@ def fit_predict_global(
 ) -> tuple[Pipeline | HistGradientBoostingRegressor, np.ndarray]:
     x_cols = feature_cols_num + feature_cols_cat
     x_train = train_df[x_cols]
-    y_train = train_df["y_siniestros_next"].astype(float)
+    y_train = train_df[OBJETIVO].astype(float)
     x_pred = pred_df[x_cols]
 
     w = np.where(y_train > 0, pos_weight, 1.0).astype(float)
@@ -317,17 +354,17 @@ def fit_predict_by_class(
 
 
 def capture_table(df: pd.DataFrame, preds: np.ndarray, top_frac: float) -> pd.DataFrame:
-    tmp = df[["periodo_objetivo", "tipo_dia", "franja_horaria", "y_siniestros_next"]].copy()
+    tmp = df[["periodo_objetivo", "tipo_dia", "franja_horaria", OBJETIVO]].copy()
     tmp["pred"] = preds
 
     out_rows: list[dict] = []
     for (periodo, tipo, franja), g in tmp.groupby(["periodo_objetivo", "tipo_dia", "franja_horaria"], dropna=False):
-        y_total = float(g["y_siniestros_next"].sum())
+        y_total = float(g[OBJETIVO].sum())
         if y_total <= 0:
             continue
         k = max(1, int(np.ceil(len(g) * top_frac)))
         top = g.nlargest(k, "pred")
-        y_top = float(top["y_siniestros_next"].sum())
+        y_top = float(top[OBJETIVO].sum())
         out_rows.append(
             {
                 "periodo_objetivo": periodo,
@@ -423,7 +460,7 @@ def evaluate_candidate(
             pos_weight,
         )
 
-    y_val = val_df["y_siniestros_next"].astype(float).to_numpy()
+    y_val = val_df[OBJETIVO].astype(float).to_numpy()
     table = capture_table(val_df, pred, 0.10)
     summary = capture_summary(table, threshold=0.11)
 
@@ -589,7 +626,7 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "trend_siniestros",
         "trend_severidad",
     ] + cfg.get("extra_num", [])
-    feature_cols_cat = ["clase_via_preliminar", "tipo_dia", "franja_horaria", "highway"]
+    feature_cols_cat = ["clase_via_preliminar", "tipo_dia", "franja_horaria", "highway"] + cfg.get("extra_cat", [])
 
     eval_year = int(df["anio_objetivo"].max())
     val_year = eval_year - 1
@@ -645,7 +682,7 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         best,
     )
 
-    y_test = test["y_siniestros_next"].astype(float).to_numpy()
+    y_test = test[OBJETIVO].astype(float).to_numpy()
     mae_model = float(mean_absolute_error(y_test, pred_test))
     rmse_model = float(root_mean_squared_error(y_test, pred_test))
 
@@ -654,7 +691,7 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
     cap10_eval_summary = capture_summary(cap10_table_eval, threshold=0.11)
     cap20_eval = capture_mean(test, pred_test, 0.20)
 
-    baseline = test["lag1_siniestros"].astype(float).to_numpy()
+    baseline = test[cfg.get("baseline_lag", "lag1_siniestros")].astype(float).to_numpy()
     mae_baseline = float(mean_absolute_error(y_test, baseline))
     rmse_baseline = float(root_mean_squared_error(y_test, baseline))
     n_train, n_test = len(train), len(test)
@@ -709,6 +746,7 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "selected_pandemia_scenario": best["scenario"],
         "selected_params": best["params"],
         "selected_pos_weight": best["pos_weight"],
+        "objetivo": OBJETIVO,
         "val_years": val_years,
         "val_por_anio": best["por_anio"],
         "categoricas_nativas": CATEGORICAS_NATIVAS,
@@ -755,6 +793,7 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "selected_scenario": best["scenario"],
         "selected_params": best["params"],
         "selected_pos_weight": best["pos_weight"],
+        "objetivo": OBJETIVO,
         "categoricas_nativas": CATEGORICAS_NATIVAS,
         "model_full": model_full,
         "model_eval": model_eval,
@@ -836,7 +875,9 @@ def publicar_score(conn: psycopg.Connection, out: pd.DataFrame, tabla: str, vers
                     )
                 )
 
-        sufijo = "" if tabla == VERSIONES["v3"]["tabla_score"] else f"_{tabla}"
+        # Sufijo por version: con el nombre de la tabla, PostgreSQL corta el nombre del
+        # indice a 63 caracteres y v6 y v6_sev chocaban.
+        sufijo = "" if tabla == VERSIONES["v3"]["tabla_score"] else f"_{version}"
         cur.execute(f"CREATE INDEX idx_indice_din_periodo{sufijo} ON {tabla} (periodo_objetivo)")
         cur.execute(f"CREATE INDEX idx_indice_din_nivel{sufijo} ON {tabla} (nivel_4)")
         cur.execute(f"CREATE INDEX idx_indice_din_tramo{sufijo} ON {tabla} (tramo_id)")
@@ -854,15 +895,16 @@ def main() -> None:
     )
     args = ap.parse_args()
     cfg = VERSIONES[args.version]
-    global CATEGORICAS_NATIVAS
+    global CATEGORICAS_NATIVAS, OBJETIVO
     CATEGORICAS_NATIVAS = cfg.get("categoricas_nativas", False)
+    OBJETIVO = cfg.get("objetivo", "y_siniestros_next")
     model_path = MODEL_DIR / f"indice_dinamico_{args.version}.joblib"
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
     with psycopg.connect(conninfo()) as conn:
-        df = cargar_dataset(conn, cfg["dataset"], cfg.get("extra_num"))
+        df = cargar_dataset(conn, cfg["dataset"], cfg.get("extra_num"), cfg.get("extra_cat"))
         print(f"[Fase3] {args.version}: {len(df):,} filas leidas de {cfg['dataset']}", flush=True)
         model_bundle, metrics, out = entrenar_y_predecir(df, args.version)
         publicar_score(conn, out, cfg["tabla_score"], args.version)

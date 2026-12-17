@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compara modelos de Fase 3 sobre el mismo conjunto de evaluación.
 
-Usa el dataset de calendario completo (021, con las columnas de 022) y evalúa, sobre las mismas filas del
+Usa el dataset de calendario completo (021, con las columnas de 022 y 023) y evalúa, sobre las mismas filas del
 año de evaluación (el último año objetivo con datos):
   - el model_eval de cada versión indicada (entrenado sin ver el año de evaluación);
   - baselines sin aprendizaje: mes anterior, promedio 3 meses, promedio 12 meses
@@ -32,10 +32,11 @@ import psycopg
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import entrenar_indice_dinamico_ml as ml  # noqa: E402
 
-# Tabla de v5 (022): mismas filas que la de v4 (021) y además las columnas que v5 usa.
-# v3 y v4 ignoran las columnas extra.
-TABLA = ml.VERSIONES["v5"]["dataset"]
-EXTRA = ml.VERSIONES["v5"]["extra_num"]
+# Vista de v6 (023): mismas filas que la tabla de v4 (021) y además las columnas que
+# usan v5 y v6. Cada modelo toma solo sus variables.
+TABLA = ml.VERSIONES["v6"]["dataset"]
+EXTRA = ml.VERSIONES["v6"]["extra_num"]
+EXTRA_CAT = ml.VERSIONES["v6"]["extra_cat"]
 
 
 def predecir(bundle: dict, df: pd.DataFrame) -> np.ndarray:
@@ -56,6 +57,8 @@ def predecir(bundle: dict, df: pd.DataFrame) -> np.ndarray:
 
 def resumen(df: pd.DataFrame, score: np.ndarray, rng: np.random.Generator) -> dict:
     s = score + rng.uniform(0, 1e-9, len(score))
+    sev = df.rename(columns={"y_siniestros_next": "_n", "y_severidad_next": "y_siniestros_next"})
+    sev_t10 = ml.capture_summary(ml.capture_table(sev, s, 0.10), threshold=0.11)
     t10 = ml.capture_table(df, s, 0.10)
     r10 = ml.capture_summary(t10, threshold=0.11)
     return {
@@ -66,6 +69,7 @@ def resumen(df: pd.DataFrame, score: np.ndarray, rng: np.random.Generator) -> di
         "capture_top10_p25": r10["p25"],
         "capture_top10_pct_ge_0_11": r10["pct_ge_threshold"],
         "lift_top10": r10["mean"] / 0.10,
+        "captura_severidad_top10": sev_t10["mean"],
     }
 
 
@@ -91,7 +95,7 @@ def main() -> None:
                 wacc AS (PARTITION BY tramo_id, tipo_dia, franja_horaria ORDER BY periodo)
             ) x WHERE EXTRACT(YEAR FROM periodo_objetivo) = {anio_eval}
         ) q"""
-        df = ml.cargar_dataset(conn, sub, EXTRA)
+        df = ml.cargar_dataset(conn, sub, EXTRA, EXTRA_CAT)
         extra = pd.DataFrame(
             conn.execute(
                 f"""SELECT tramo_id, tipo_dia, franja_horaria, periodo, base_roll12, base_hist_total
