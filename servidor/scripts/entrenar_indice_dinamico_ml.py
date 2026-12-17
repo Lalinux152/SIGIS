@@ -42,7 +42,52 @@ VERSIONES = {
         "sql": "sql/021_fase3_dataset_ml_calendario_rm.sql",
         "dataset_version": "rm_2020_plus_ml_calendario_v4",
     },
+    # v5: mismas filas que v4 + historia larga y tramos vecinos (022), categoricas
+    # nativas del modelo, peso de los meses con siniestros como parte de la busqueda
+    # y seleccion validada en los dos anios previos al de evaluacion.
+    "v5": {
+        "dataset": "fase3_tramo_mes_calendario_v5_rm",
+        "tabla_score": "indice_dinamico_tramo_mes_calendario_v5_rm",
+        "sql": "sql/022_fase3_dataset_ml_historia_vecinos_rm.sql",
+        "dataset_version": "rm_2020_plus_ml_historia_vecinos_v5",
+        "extra_num": [
+            "roll6_siniestros",
+            "roll12_siniestros",
+            "roll12_severidad",
+            "hist_siniestros",
+            "hist_severidad",
+            "hist_tasa_mes",
+            "meses_desde_ultimo",
+            "tramo_roll12",
+            "tramo_hist",
+            "vec_n",
+            "vec_roll12",
+            "vec_hist",
+            "vec_tramo_roll12",
+            "vec_tramo_hist",
+        ],
+        "categoricas_nativas": True,
+        "anios_validacion": 2,
+        "pesos_positivos": [1.0, 2.0],
+        "grid": [
+            {"loss": "poisson", "max_depth": 8, "learning_rate": 0.05, "max_iter": 300, "min_samples_leaf": 40},
+            {"loss": "poisson", "max_depth": 8, "learning_rate": 0.03, "max_iter": 500, "min_samples_leaf": 15},
+            {"loss": "poisson", "max_depth": 10, "learning_rate": 0.05, "max_iter": 400,
+             "min_samples_leaf": 100, "l2_regularization": 1.0},
+        ],
+    },
 }
+
+# Valores de v3 y v4, que no definen estas claves.
+GRID_BASE = [
+    {"loss": "poisson", "max_depth": 6, "learning_rate": 0.05, "max_iter": 220, "min_samples_leaf": 40},
+    {"loss": "poisson", "max_depth": 8, "learning_rate": 0.05, "max_iter": 280, "min_samples_leaf": 40},
+    {"loss": "poisson", "max_depth": 10, "learning_rate": 0.03, "max_iter": 420, "min_samples_leaf": 25},
+    {"loss": "poisson", "max_depth": 8, "learning_rate": 0.03, "max_iter": 500, "min_samples_leaf": 15},
+]
+PESO_POSITIVO_BASE = 2.0
+# main() la activa segun la version (v5); v3 y v4 usan one-hot.
+CATEGORICAS_NATIVAS = False
 
 COLUMNAS_TEXTO = ["highway", "clase_via_preliminar", "tipo_dia", "franja_horaria"]
 COLUMNAS_FLOAT = [
@@ -84,9 +129,11 @@ def conninfo() -> str:
     )
 
 
-def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
+def cargar_dataset(conn: psycopg.Connection, tabla: str, extra_cols: list[str] | None = None) -> pd.DataFrame:
     """Lee el dataset con COPY a un CSV temporal: el calendario completo (v4) tiene
     millones de filas y no cabe en memoria como lista de diccionarios."""
+    extra_cols = extra_cols or []
+    extra_sql = "".join(f"\n          {c}," for c in extra_cols)
     query = f"""
         SELECT
           periodo,
@@ -114,7 +161,7 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
           roll3_severidad,
           COALESCE(periodo_pandemia, 0) AS periodo_pandemia,
           COALESCE(gap_meses, 1) AS gap_meses,
-          e_norm,
+          e_norm,{extra_sql}
           y_siniestros_next,
           y_severidad_next
         FROM {tabla}
@@ -130,7 +177,7 @@ def cargar_dataset(conn: psycopg.Connection, tabla: str) -> pd.DataFrame:
                     for bloque in copy:
                         destino.write(bloque)
         dtypes = {c: "category" for c in COLUMNAS_TEXTO}
-        dtypes.update({c: "float64" for c in COLUMNAS_FLOAT})
+        dtypes.update({c: "float64" for c in COLUMNAS_FLOAT + extra_cols})
         # Por bloques, para no tener a la vez el CSV completo como texto y el DataFrame.
         bloques = []
         for bloque in pd.read_csv(
@@ -192,18 +239,25 @@ def fit_predict_global(
     feature_cols_cat: list[str],
     params: dict,
     pandemic_weight: float,
-) -> tuple[Pipeline, np.ndarray]:
+    pos_weight: float = PESO_POSITIVO_BASE,
+) -> tuple[Pipeline | HistGradientBoostingRegressor, np.ndarray]:
     x_cols = feature_cols_num + feature_cols_cat
     x_train = train_df[x_cols]
     y_train = train_df["y_siniestros_next"].astype(float)
     x_pred = pred_df[x_cols]
 
+    w = np.where(y_train > 0, pos_weight, 1.0).astype(float)
+    w = w * np.where(train_df["periodo_pandemia"].astype(int).to_numpy() == 1, pandemic_weight, 1.0)
+
+    if CATEGORICAS_NATIVAS:
+        # Las columnas de texto ya son category de pandas: el modelo las usa sin one-hot.
+        model = HistGradientBoostingRegressor(random_state=42, categorical_features="from_dtype", **params)
+        model.fit(x_train, y_train, sample_weight=w)
+        return model, np.maximum(model.predict(x_pred), 0.0)
+
     pre = build_preprocessor(feature_cols_num, feature_cols_cat)
     model = HistGradientBoostingRegressor(random_state=42, **params)
     pipe = Pipeline([("pre", pre), ("model", model)])
-
-    w = np.where(y_train > 0, 2.0, 1.0).astype(float)
-    w = w * np.where(train_df["periodo_pandemia"].astype(int).to_numpy() == 1, pandemic_weight, 1.0)
 
     pipe.fit(x_train, y_train, model__sample_weight=w)
     pred = np.maximum(pipe.predict(x_pred), 0.0)
@@ -217,20 +271,15 @@ def fit_predict_by_class(
     feature_cols_cat: list[str],
     params: dict,
     pandemic_weight: float,
+    pos_weight: float = PESO_POSITIVO_BASE,
 ) -> tuple[dict[str, Pipeline], np.ndarray]:
     classes = sorted(pred_df["clase_via_preliminar"].dropna().unique().tolist())
     models: dict[str, Pipeline] = {}
     pred = np.zeros(len(pred_df), dtype=float)
 
-    # Fallback global cuando una clase queda con muy pocos datos.
-    fallback_model, _ = fit_predict_global(
-        train_df,
-        pred_df,
-        feature_cols_num,
-        feature_cols_cat,
-        params,
-        pandemic_weight,
-    )
+    # Fallback global cuando una clase queda con muy pocos datos. Se entrena solo si
+    # hace falta: es determinista (random_state fijo), asi que no cambia resultados.
+    fallback_model = None
 
     for clase in classes:
         tr = train_df[train_df["clase_via_preliminar"] == clase]
@@ -238,6 +287,16 @@ def fit_predict_by_class(
         te = pred_df.loc[te_idx]
 
         if len(tr) < 500 or len(te) == 0:
+            if fallback_model is None:
+                fallback_model, _ = fit_predict_global(
+                    train_df,
+                    pred_df.iloc[:1],
+                    feature_cols_num,
+                    feature_cols_cat,
+                    params,
+                    pandemic_weight,
+                    pos_weight,
+                )
             pred_vals = np.maximum(fallback_model.predict(te[feature_cols_num + feature_cols_cat]), 0.0)
             pred[pred_df.index.get_indexer(te_idx)] = pred_vals
             continue
@@ -249,6 +308,7 @@ def fit_predict_by_class(
             feature_cols_cat,
             params,
             pandemic_weight,
+            pos_weight,
         )
         models[clase] = model
         pred[pred_df.index.get_indexer(te_idx)] = pred_vals
@@ -317,6 +377,7 @@ def evaluate_candidate(
     params: dict,
     mode: str,
     scenario: str,
+    pos_weight: float = PESO_POSITIVO_BASE,
 ) -> dict:
     if scenario == "exclude_pandemia":
         tr = train_df[train_df["periodo_pandemia"] == 0].copy()
@@ -349,6 +410,7 @@ def evaluate_candidate(
             feature_cols_cat,
             params,
             pandemic_weight,
+            pos_weight,
         )
     else:
         model, pred = fit_predict_global(
@@ -358,6 +420,7 @@ def evaluate_candidate(
             feature_cols_cat,
             params,
             pandemic_weight,
+            pos_weight,
         )
 
     y_val = val_df["y_siniestros_next"].astype(float).to_numpy()
@@ -368,6 +431,7 @@ def evaluate_candidate(
         "params": params,
         "mode": mode,
         "scenario": scenario,
+        "pos_weight": pos_weight,
         "cap10_mean": summary["mean"],
         "cap10_min": summary["min"],
         "mae": float(mean_absolute_error(y_val, pred)),
@@ -378,42 +442,76 @@ def evaluate_candidate(
 
 
 def seleccionar_mejor_config(
-    train_tune: pd.DataFrame,
-    val_tune: pd.DataFrame,
+    splits: list[tuple[int, pd.DataFrame, pd.DataFrame]],
     feature_cols_num: list[str],
     feature_cols_cat: list[str],
+    grid: list[dict] | None = None,
+    pos_weights: list[float] | None = None,
 ) -> dict:
-    grid = [
-        {"loss": "poisson", "max_depth": 6, "learning_rate": 0.05, "max_iter": 220, "min_samples_leaf": 40},
-        {"loss": "poisson", "max_depth": 8, "learning_rate": 0.05, "max_iter": 280, "min_samples_leaf": 40},
-        {"loss": "poisson", "max_depth": 10, "learning_rate": 0.03, "max_iter": 420, "min_samples_leaf": 25},
-        {"loss": "poisson", "max_depth": 8, "learning_rate": 0.03, "max_iter": 500, "min_samples_leaf": 15},
-    ]
+    """Elige la configuracion por captura top-10 en validacion.
+
+    splits: (anio_validacion, train, val). Con varios anios, las metricas de cada
+    configuracion se promedian entre ellos; con uno solo (v3 y v4) el resultado es
+    el mismo que antes. El anio de evaluacion nunca participa en la seleccion.
+    """
+    grid = grid or GRID_BASE
+    pos_weights = pos_weights or [PESO_POSITIVO_BASE]
     modes = ["global", "por_clase"]
     scenarios = ["downweight_pandemia", "exclude_pandemia"]
 
     best: dict | None = None
+    n_total = len(grid) * len(modes) * len(scenarios) * len(pos_weights)
+    n = 0
     for params in grid:
         for mode in modes:
             for scenario in scenarios:
-                res = evaluate_candidate(
-                    train_tune,
-                    val_tune,
-                    feature_cols_num,
-                    feature_cols_cat,
-                    params,
-                    mode,
-                    scenario,
-                )
-                if best is None:
-                    best = res
-                    continue
+                for pos_weight in pos_weights:
+                    n += 1
+                    por_anio = []
+                    for anio_val, train_tune, val_tune in splits:
+                        r = evaluate_candidate(
+                            train_tune,
+                            val_tune,
+                            feature_cols_num,
+                            feature_cols_cat,
+                            params,
+                            mode,
+                            scenario,
+                            pos_weight,
+                        )
+                        r["anio_val"] = anio_val
+                        por_anio.append(r)
+                    res = {
+                        "params": params,
+                        "mode": mode,
+                        "scenario": scenario,
+                        "pos_weight": pos_weight,
+                        "cap10_mean": float(np.mean([r["cap10_mean"] for r in por_anio])),
+                        "cap10_min": float(np.mean([r["cap10_min"] for r in por_anio])),
+                        "mae": float(np.mean([r["mae"] for r in por_anio])),
+                        "rmse": float(np.mean([r["rmse"] for r in por_anio])),
+                        "por_anio": [
+                            {k: r[k] for k in ("anio_val", "cap10_mean", "cap10_min", "mae", "rmse")}
+                            for r in por_anio
+                        ],
+                        "model": None,
+                    }
+                    if len(splits) > 1:
+                        print(
+                            f"[Fase3]   {n}/{n_total} {mode} / {scenario} / w+={pos_weight} / {params}: "
+                            f"cap10 {res['cap10_mean']:.4f}",
+                            flush=True,
+                        )
+                    del por_anio
+                    if best is None:
+                        best = res
+                        continue
 
-                # Objetivo principal: ranking operativo estable.
-                cand = (res["cap10_mean"], res["cap10_min"], -res["mae"])
-                cur = (best["cap10_mean"], best["cap10_min"], -best["mae"])
-                if cand > cur:
-                    best = res
+                    # Objetivo principal: ranking operativo estable.
+                    cand = (res["cap10_mean"], res["cap10_min"], -res["mae"])
+                    cur = (best["cap10_mean"], best["cap10_min"], -best["mae"])
+                    if cand > cur:
+                        best = res
 
     if best is None:
         raise RuntimeError("No se pudo seleccionar configuracion para Fase 3.")
@@ -430,6 +528,7 @@ def fit_with_config(
     mode = config["mode"]
     scenario = config["scenario"]
     params = config["params"]
+    pos_weight = config.get("pos_weight", PESO_POSITIVO_BASE)
 
     if scenario == "exclude_pandemia":
         tr = train_df[train_df["periodo_pandemia"] == 0].copy()
@@ -449,6 +548,7 @@ def fit_with_config(
             feature_cols_cat,
             params,
             pandemic_weight,
+            pos_weight,
         )
     return fit_predict_global(
         tr,
@@ -457,10 +557,12 @@ def fit_with_config(
         feature_cols_cat,
         params,
         pandemic_weight,
+        pos_weight,
     )
 
 
 def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str, float | list], pd.DataFrame]:
+    cfg = VERSIONES[version]
     df = preprocesar_features(df)
     df["anio_objetivo"] = pd.to_datetime(df["periodo_objetivo"]).dt.year
 
@@ -486,37 +588,49 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "mes_cos",
         "trend_siniestros",
         "trend_severidad",
-    ]
+    ] + cfg.get("extra_num", [])
     feature_cols_cat = ["clase_via_preliminar", "tipo_dia", "franja_horaria", "highway"]
 
     eval_year = int(df["anio_objetivo"].max())
     val_year = eval_year - 1
+    n_anios_val = cfg.get("anios_validacion", 1)
+    val_years = [eval_year - k for k in range(n_anios_val, 0, -1)]
 
     if not (df["anio_objetivo"] < eval_year).any():
         raise RuntimeError("No hay filas de entrenamiento para Fase 3.")
 
     # Mismas filas y orden que filtrar desde train; se arman antes que train/test
     # para no tener las cuatro particiones en memoria a la vez.
-    train_tune = df[df["anio_objetivo"] < val_year].copy()
-    val_tune = df[df["anio_objetivo"] == val_year].copy()
+    splits = [
+        (vy, df[df["anio_objetivo"] < vy].copy(), df[df["anio_objetivo"] == vy].copy())
+        for vy in val_years
+    ]
+    splits = [s for s in splits if not s[1].empty and not s[2].empty]
 
-    if train_tune.empty or val_tune.empty:
+    if not splits:
         train = df[df["anio_objetivo"] < eval_year].copy()
         train_tune = train.sample(frac=0.8, random_state=42)
         val_tune = train.drop(train_tune.index)
         val_year = int(pd.to_datetime(val_tune["periodo_objetivo"]).dt.year.mode().iloc[0])
-        del train
+        splits = [(val_year, train_tune, val_tune)]
+        del train, train_tune, val_tune
+    val_years = [s[0] for s in splits]
 
     best = seleccionar_mejor_config(
-        train_tune,
-        val_tune,
+        splits,
         feature_cols_num,
         feature_cols_cat,
+        cfg.get("grid"),
+        cfg.get("pesos_positivos"),
     )
     best["model"] = None
-    del train_tune, val_tune
+    del splits
     gc.collect()
-    print(f"[Fase3] Configuracion elegida: {best['mode']} / {best['scenario']} / {best['params']}", flush=True)
+    print(
+        f"[Fase3] Configuracion elegida: {best['mode']} / {best['scenario']} / "
+        f"w+={best['pos_weight']} / {best['params']}",
+        flush=True,
+    )
 
     train = df[df["anio_objetivo"] < eval_year].copy()
     test = df[df["anio_objetivo"] == eval_year].copy()
@@ -594,6 +708,11 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "selected_mode": best["mode"],
         "selected_pandemia_scenario": best["scenario"],
         "selected_params": best["params"],
+        "selected_pos_weight": best["pos_weight"],
+        "val_years": val_years,
+        "val_por_anio": best["por_anio"],
+        "categoricas_nativas": CATEGORICAS_NATIVAS,
+        "feature_cols_num": feature_cols_num,
         "mae_eval": mae_model,
         "rmse_eval": rmse_model,
         "capture_top05_eval": cap5_eval,
@@ -635,6 +754,8 @@ def entrenar_y_predecir(df: pd.DataFrame, version: str) -> tuple[dict, dict[str,
         "selected_mode": best["mode"],
         "selected_scenario": best["scenario"],
         "selected_params": best["params"],
+        "selected_pos_weight": best["pos_weight"],
+        "categoricas_nativas": CATEGORICAS_NATIVAS,
         "model_full": model_full,
         "model_eval": model_eval,
     }
@@ -733,13 +854,15 @@ def main() -> None:
     )
     args = ap.parse_args()
     cfg = VERSIONES[args.version]
+    global CATEGORICAS_NATIVAS
+    CATEGORICAS_NATIVAS = cfg.get("categoricas_nativas", False)
     model_path = MODEL_DIR / f"indice_dinamico_{args.version}.joblib"
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
     with psycopg.connect(conninfo()) as conn:
-        df = cargar_dataset(conn, cfg["dataset"])
+        df = cargar_dataset(conn, cfg["dataset"], cfg.get("extra_num"))
         print(f"[Fase3] {args.version}: {len(df):,} filas leidas de {cfg['dataset']}", flush=True)
         model_bundle, metrics, out = entrenar_y_predecir(df, args.version)
         publicar_score(conn, out, cfg["tabla_score"], args.version)
