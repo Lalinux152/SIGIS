@@ -19,7 +19,7 @@ from .velocidad import RADIO_CALLE_M, elegir_calle, normalizar_rumbo
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-app = FastAPI(title="SIGIS", version="0.1.0")
+app = FastAPI(title="SIGIS", version="0.2.0")
 
 
 @app.on_event("startup")
