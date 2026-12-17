@@ -813,7 +813,7 @@ class HojaRuta extends StatelessWidget {
           if (elegida.rol != 'red') ...[
             const SizedBox(height: 4),
             Text(
-              'Calculado con el índice dinámico. El riesgo puede cambiar; ninguna ruta lo elimina.',
+              'Calculado con el índice histórico de riesgo para este día y franja horaria. El riesgo puede cambiar; ninguna ruta lo elimina',
               style: Theme.of(context).textTheme.bodySmall
                   ?.copyWith(color: const Color(0xFF6B675F)),
             ),
