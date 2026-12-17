@@ -10,8 +10,14 @@ Future<bool> publicarAlertaRiesgo({
   required String cuerpo,
 }) async {
   try {
-    if (web.Notification.permission != 'granted') {
+    if (web.Notification.permission == 'denied') {
       return false;
+    }
+    if (web.Notification.permission != 'granted') {
+      final permiso = (await web.Notification.requestPermission().toDart).toDart;
+      if (permiso != 'granted') {
+        return false;
+      }
     }
     _abierta?.close();
     final alto = nivel == 'alto';

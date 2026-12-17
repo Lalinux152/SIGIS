@@ -2073,22 +2073,29 @@ class _ConexionPageState extends State<ConexionPage>
       return;
     }
     final metros = distanciaMetros(lng, lat, paso.lng!, paso.lat!);
-    for (final umbral in const [200.0, 100.0, 50.0]) {
+    // El umbral más chico que ya se cumplió, para no decir "doscientos metros"
+    // cuando el usuario ya está a menos de cincuenta.
+    const umbrales = [50.0, 100.0, 200.0];
+    for (final umbral in umbrales) {
       if (metros > umbral) {
         continue;
       }
       final clave = '$indice-$umbral';
       if (_avisosProximidadPaso.contains(clave)) {
-        continue;
+        return;
       }
-      _avisosProximidadPaso.add(clave);
+      for (final otro in umbrales) {
+        if (otro >= umbral) {
+          _avisosProximidadPaso.add('$indice-$otro');
+        }
+      }
       final dist = umbral == 50
           ? 'en cincuenta metros'
           : umbral == 100
           ? 'en cien metros'
           : 'en doscientos metros';
       _voz.decir('$dist, ${frasePaso(paso)}');
-      break;
+      return;
     }
   }
 
@@ -2171,6 +2178,7 @@ class _ConexionPageState extends State<ConexionPage>
         );
         _recalculando = false;
       });
+      await retirarAlertaRiesgo();
       await _dibujarRutas();
       await _anunciarPasoActual(forzar: true);
     } catch (_) {

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sigis/navegacion.dart';
 import 'package:sigis/rutas.dart';
+import 'package:sigis/voz_navegacion.dart';
 
 void main() {
   test('lee las tres opciones y arma el geojson con el color de riesgo', () {
@@ -142,6 +143,52 @@ void main() {
     final zona = zonaRiesgoCercana(-70.6495, -33.45005, tramos);
     expect(zona, isNotNull);
     expect(zona!.nivel, 'alto');
+
+    final lejos = zonaRiesgoCercana(-70.60, -33.40, tramos);
+    expect(lejos, isNull);
+
+    final soloMedio = [
+      tramos[0],
+      tramos[1],
+    ];
+    final media = zonaRiesgoCercana(-70.6484, -33.4502, soloMedio);
+    expect(media, isNotNull);
+    expect(media!.nivel, 'medio');
+  });
+
+  test('la frase de voz nombra la calle una sola vez', () {
+    const paso = PasoNav(
+      instruccion: 'Gira a la derecha.',
+      calle: 'Av. Álvaro Obregón',
+      distanciaMetros: 200,
+      duracionSegundos: 40,
+    );
+    expect(
+      frasePaso(paso),
+      'Gira a la derecha por Av. Álvaro Obregón.',
+    );
+    expect(
+      frasePaso(
+        const PasoNav(
+          instruccion: 'Continúa por Av. Álvaro Obregón.',
+          calle: 'Av. Álvaro Obregón',
+          distanciaMetros: 80,
+          duracionSegundos: 15,
+        ),
+      ),
+      'Continúa por Av. Álvaro Obregón.',
+    );
+    expect(
+      frasePaso(
+        const PasoNav(
+          instruccion: 'Has llegado.',
+          calle: '  ',
+          distanciaMetros: 0,
+          duracionSegundos: 0,
+        ),
+      ),
+      'Has llegado.',
+    );
   });
 
   testWidgets('la hoja muestra las tres formas de llegar', (tester) async {
@@ -177,6 +224,72 @@ void main() {
     expect(find.text('Bajo'), findsOneWidget);
     expect(find.text('Alto'), findsOneWidget);
     expect(find.text('Iniciar ruta · 18 min'), findsOneWidget);
+  });
+
+  testWidgets('el banner avisa la zona de alto riesgo al recalcular', (
+    tester,
+  ) async {
+    const paso = PasoNav(
+      instruccion: 'Sigue derecho.',
+      calle: 'Calle 1',
+      distanciaMetros: 80,
+      duracionSegundos: 20,
+    );
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: BannerManiobra(
+            paso: paso,
+            distancia: '80 m',
+            alertaRiesgo: AlertaZonaRiesgo(
+              nivel: 'alto',
+              indiceTramo: 2,
+              distanciaMetros: 12,
+            ),
+            recalculando: true,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('80 m'), findsOneWidget);
+    expect(find.text('Recalculando ruta…'), findsOneWidget);
+    expect(find.text('Zona de alto riesgo cerca'), findsOneWidget);
+    expect(find.text('Calle 1'), findsNothing);
+  });
+
+  testWidgets('en ruta la hoja ofrece silenciar la voz', (tester) async {
+    final opciones = opcionesDesdeJson({
+      'ok': true,
+      'opciones': [
+        _opcion('segura', 'Recomendada', 'Menor exposición', 1080, 'bajo'),
+      ],
+    });
+    var silenciada = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HojaRuta(
+            opciones: opciones,
+            seleccion: 0,
+            navegando: true,
+            cargando: false,
+            onElegir: (_) {},
+            onIniciar: () {},
+            onSalir: () {},
+            vozActiva: true,
+            onAlternarVoz: () => silenciada = true,
+            recalculando: true,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Recalculando por desvío…'), findsOneWidget);
+    expect(find.byTooltip('Silenciar voz'), findsOneWidget);
+    await tester.tap(find.byTooltip('Silenciar voz'));
+    expect(silenciada, isTrue);
   });
 }
 
