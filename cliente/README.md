@@ -4,7 +4,7 @@ App Flutter que usa la persona. Muestra el estado de la conexión y el mapa. No 
 
 La URL del servidor entra por `API_BASE` (por defecto `http://127.0.0.1:8000`). El token público de Mapbox entra por `ACCESS_TOKEN`.
 
-Con el mapa se puede buscar una dirección, usar la ubicación del dispositivo y trazar la ruta hasta un lugar o hasta un siniestro. El token público tiene que incluir Geocoding API y Directions API, además de los permisos del mapa. Eso se activa al editar el token en https://account.mapbox.com/access-tokens/. El navegador pide permiso de ubicación cuando tocás "Mi ubicación" o "Cómo llegar".
+Con el mapa se puede buscar una dirección, usar la ubicación del dispositivo y trazar la ruta hasta un lugar o hasta un siniestro. El token público tiene que incluir Geocoding API y Directions API, además de los permisos del mapa. Eso se activa al editar el token en https://account.mapbox.com/access-tokens/. El navegador pide permiso de ubicación cuando tocas "Mi ubicación" o "Cómo llegar".
 
 ```bash
 flutter pub get
@@ -17,7 +17,7 @@ El servidor tiene que estar corriendo antes. Cómo levantarlo está en `../servi
 
 En un emulador Android la API del host es `http://10.0.2.2:8000`.
 
-Con la alerta prendida, la app mide la velocidad una vez por minuto con el GPS y, solo dentro de la Región Metropolitana, compara contra el límite de la calle. Si lo superás conduciendo, muestra un aviso en la pantalla y una notificación del sistema. El límite sale de la base (`GET /velocidad/limite`), no del SDK de Mapbox.
+Con la alerta prendida, la app mide la velocidad una vez por minuto con el GPS y, solo dentro de la Región Metropolitana, compara contra el límite de la calle. Si lo superas conduciendo, muestra un aviso en la pantalla y una notificación del sistema. El límite sale de la base (`GET /velocidad/limite`), no del SDK de Mapbox.
 
 Durante la navegación, la app avisa (banner, notificación y voz) antes de entrar a una zona de riesgo alto de la ruta: a 400 m en zona urbana y a 1,5 km en zona rural y autopista. La distancia se mide por la ruta, solo hacia adelante, y cada zona se avisa una vez. Tramos de riesgo alto separados por menos de 100 m cuentan como una sola zona. El riesgo medio no avisa (eran tantos tramos que el aviso se repetía cada poco más de un kilómetro); se ve en el color de la ruta. La zona de cada tramo la entrega `/rutas/opciones` (ver `servidor/README.md`, «Perfil de siniestros por tramo»).
 

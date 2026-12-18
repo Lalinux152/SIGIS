@@ -634,6 +634,90 @@ void _pruebasDelPiloto() {
     );
     expect(find.text(avisoSinRiesgoBus), findsOneWidget);
     expect(find.text(avisoRiesgoRuta), findsNothing);
+    expect(find.text('Recorrido en bus'), findsOneWidget);
+  });
+
+  testWidgets('en bus la hoja lista la micro, el paradero y el metro', (
+    tester,
+  ) async {
+    final opciones = opcionesDesdeJson({
+      'ok': true,
+      'perfil': 'red',
+      'opciones': [
+        {
+          'rol': 'red',
+          'etiqueta': '210 · L1',
+          'subtitulo': 'Con transbordo',
+          'detalle': 'Recorrido con los servicios programados de RED.',
+          'duracion_segundos': 900,
+          'distancia_metros': 3200,
+          'riesgo': 0,
+          'zonas_altas': 0,
+          'zonas_medias': 0,
+          'pasos': [
+            {
+              'instruccion': 'Camina 80 m hasta paradero Las Rejas.',
+              'distancia_metros': 80,
+              'duracion_segundos': 60,
+            },
+            {
+              'instruccion':
+                  'Toma el bus 210 hacia Maipú y baja en Escuela Militar.',
+              'distancia_metros': 2400,
+              'duracion_segundos': 500,
+            },
+            {
+              'instruccion': 'Camina al transbordo en Escuela Militar.',
+              'distancia_metros': 40,
+              'duracion_segundos': 90,
+            },
+            {
+              'instruccion':
+                  'Toma el metro L1 hacia Los Dominicos y baja en Tobalaba.',
+              'distancia_metros': 700,
+              'duracion_segundos': 250,
+            },
+          ],
+          'tramos': [
+            {
+              'nivel': 'red',
+              'coordinates': [
+                [-70.66, -33.45],
+                [-70.62, -33.43],
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HojaRuta(
+            opciones: opciones,
+            seleccion: 0,
+            navegando: false,
+            cargando: false,
+            onElegir: (_) {},
+            onIniciar: () {},
+            onSalir: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('210 · L1'), findsOneWidget);
+    expect(find.text('Con transbordo'), findsOneWidget);
+    expect(find.text('Camina 80 m hasta paradero Las Rejas.'), findsOneWidget);
+    expect(
+      find.text('Toma el bus 210 hacia Maipú y baja en Escuela Militar.'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Toma el metro L1 hacia Los Dominicos y baja en Tobalaba.'),
+      findsOneWidget,
+    );
+    expect(find.text('Bajo'), findsNothing);
   });
 
   testWidgets('el aviso de velocidad se ve dentro de la app', (tester) async {

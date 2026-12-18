@@ -101,7 +101,7 @@ def test_una_vista_amplia_no_manda_el_geojson():
     assert cuerpo["devueltos"] == 0
     assert cuerpo["geojson"]["features"] == []
     assert cuerpo["en_vista"] == MAX_CUADRAS_VISTA + 1
-    assert "Acercá el mapa" in cuerpo["aviso"]
+    assert "Acerca el mapa" in cuerpo["aviso"]
 
 
 def test_la_cuadra_lleva_su_id_para_pedir_el_resumen():

@@ -1,6 +1,6 @@
 # Servidor SIGIS
 
-API FastAPI dedicada al funcionamiento de la app. Acá se procesa la conexión con PostgreSQL/PostGIS (base `mapa`). El cliente solo consume HTTP.
+API FastAPI dedicada al funcionamiento de la app. Aquí se procesa la conexión con PostgreSQL/PostGIS (base `mapa`). El cliente solo consume HTTP.
 
 - `app/main.py` — aplicación FastAPI. `GET /salud` comprueba Postgres, PostGIS y un punto.
 - `sql/001_postgis.sql` — extensión PostGIS, rol `sigis` y tabla `puntos`.

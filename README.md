@@ -25,7 +25,7 @@ Antes, la base `mapa` tiene que existir y estar preparada:
 sudo -u postgres psql -d mapa -f servidor/sql/001_postgis.sql
 ```
 
-La API lee `servidor/.env` (`PGUSER=sigis`, `PGPASSWORD=sigis`). Si ya tenés otro usuario de la base, cambialo ahí.
+La API lee `servidor/.env` (`PGUSER=sigis`, `PGPASSWORD=sigis`). Si ya tienes otro usuario de la base, cámbialo ahí.
 
 http://127.0.0.1:8000/salud tiene que devolver `"ok": true` y el punto.
 
