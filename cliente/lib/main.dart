@@ -254,12 +254,41 @@ class ResumenZona {
     required this.tipoPredominante,
     required this.causaPrincipal,
     required this.horariosMayorRiesgo,
+    this.alcance = 'radio',
+    this.radioMetros,
+    this.anioDesde,
+    this.anioHasta,
   });
 
   final int frecuencia;
   final String tipoPredominante;
   final String causaPrincipal;
   final List<String> horariosMayorRiesgo;
+
+  /// 'cuadra' si resume la cuadra tocada; 'radio' si es un círculo.
+  final String alcance;
+  final int? radioMetros;
+  final int? anioDesde;
+  final int? anioHasta;
+
+  String get textoFrecuencia => textoFrecuenciaZona(
+    frecuencia: frecuencia,
+    alcance: alcance,
+    radioMetros: radioMetros,
+    anioDesde: anioDesde,
+    anioHasta: anioHasta,
+  );
+
+  /// Versión corta para el panel dentro de la hoja de ruta.
+  List<String> get lineasCortas => [
+    textoFrecuencia,
+    if (frecuencia > 0) ...[
+      'Tipo más frecuente: $tipoPredominante',
+      'Causa principal: $causaPrincipal',
+      if (horariosMayorRiesgo.isNotEmpty)
+        'Horario con más siniestros: ${horariosMayorRiesgo.first}',
+    ],
+  ];
 
   factory ResumenZona.fromJson(Map<String, dynamic> json) {
     final horariosRaw = json['horarios_mayor_riesgo'];
@@ -268,9 +297,8 @@ class ResumenZona {
       for (final item in horariosRaw) {
         if (item is Map<String, dynamic>) {
           final franja = item['franja']?.toString() ?? '';
-          final n = (item['n'] as num?)?.toInt() ?? 0;
           if (franja.isNotEmpty) {
-            horarios.add('$franja ($n)');
+            horarios.add(textoHorarioZona(franja));
           }
         }
       }
@@ -280,6 +308,10 @@ class ResumenZona {
       tipoPredominante: json['tipo_predominante']?.toString() ?? 'Sin tipo',
       causaPrincipal: json['causa_principal']?.toString() ?? 'Sin causa',
       horariosMayorRiesgo: horarios,
+      alcance: json['alcance']?.toString() ?? 'radio',
+      radioMetros: ((json['filtros'] as Map?)?['radio_m'] as num?)?.toInt(),
+      anioDesde: (json['anio_desde'] as num?)?.toInt(),
+      anioHasta: (json['anio_hasta'] as num?)?.toInt(),
     );
   }
 }
@@ -749,8 +781,11 @@ class _ConexionPageState extends State<ConexionPage>
           ? 'esta calle'
           : limite.calle!;
       if (exceso) {
-        final mensaje =
-            mensajeAlertaVelocidad(kmh.round(), calle, limite.limiteKmh!);
+        final mensaje = mensajeAlertaVelocidad(
+          kmh.round(),
+          calle,
+          limite.limiteKmh!,
+        );
         final yaAvisado = _excesoVelocidad;
         setState(() => _avisoVelocidad = mensaje);
         final publicado = await publicarAlertaVelocidad(
@@ -1102,11 +1137,15 @@ class _ConexionPageState extends State<ConexionPage>
       final radio =
           propiedades['radio']?.toString() ??
           (propiedades['agrupado'] == true ? '700' : '350');
+      // Con la cuadra, el servidor cuenta los mismos siniestros que su título;
+      // el radio queda solo para lo que no es una cuadra.
+      final cuadraId = _leerDouble(propiedades['cuadra_id'])?.round();
       final uri = Uri.parse('$_apiBase/siniestros/zona/resumen').replace(
         queryParameters: {
           'lng': lng.toString(),
           'lat': lat.toString(),
           'radio_m': radio,
+          'cuadra_id': ?cuadraId?.toString(),
         },
       );
       final respuesta = await http
@@ -1851,8 +1890,7 @@ class _ConexionPageState extends State<ConexionPage>
       );
       if (conocida == null && mounted) {
         setState(() {
-          _errorRuta =
-              'La ubicación tardó demasiado. Escribe desde dónde sales o inténtalo de nuevo.';
+          _errorRuta = 'La ubicación tardó demasiado. Escribe desde dónde sales o inténtalo de nuevo.';
         });
       }
       return conocida;
@@ -2191,7 +2229,8 @@ class _ConexionPageState extends State<ConexionPage>
       return;
     }
     final ahora = DateTime.now();
-    final enfriamiento = _ultimoRecalculo != null &&
+    final enfriamiento =
+        _ultimoRecalculo != null &&
         ahora.difference(_ultimoRecalculo!).inSeconds < 20;
     if (_lecturasFueraRuta < 3 || enfriamiento) {
       return;
@@ -2538,10 +2577,6 @@ class _ConexionPageState extends State<ConexionPage>
                     onCerrar: () => setState(() => _avisoVelocidad = null),
                   ),
                 ],
-                if (mostrarZona) ...[
-                  const SizedBox(height: 8),
-                  _panelZonaCompacto(),
-                ],
               ],
             ),
           ),
@@ -2599,6 +2634,7 @@ class _ConexionPageState extends State<ConexionPage>
                 vozActiva: _vozActiva,
                 onAlternarVoz: _alternarVoz,
                 recalculando: _recalculando,
+                panelZona: mostrarZona ? _panelZonaEnHoja() : null,
               ),
             ),
           )
@@ -2677,62 +2713,12 @@ class _ConexionPageState extends State<ConexionPage>
     setState(() => _abajoControles = bottom);
   }
 
-  Widget _panelZonaCompacto() {
-    final resumenZona = _resumenZona;
-    final theme = Theme.of(context);
-    return Material(
-      elevation: 3,
-      borderRadius: BorderRadius.circular(14),
-      color: const Color(0xFFF2F7F5),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.info_outline, size: 16, color: colorSigis),
-                const SizedBox(width: 6),
-                const Expanded(
-                  child: Text(
-                    'Panel de zona',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Cerrar',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 32,
-                    minHeight: 32,
-                  ),
-                  onPressed: () => setState(() => _panelZonaCerrado = true),
-                  icon: const Icon(Icons.close, size: 18, color: colorSigis),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            if (_cargandoResumenZona)
-              const Text('Consultando información de la zona...')
-            else if (_errorResumenZona != null)
-              Text(_errorResumenZona!, style: theme.textTheme.bodySmall)
-            else if (resumenZona == null)
-              Text(
-                'Toca un recuadro del mapa para ver frecuencia, tipo, causa y horarios de mayor riesgo.',
-                style: theme.textTheme.bodySmall,
-              )
-            else
-              Text(
-                'Frecuencia ${_miles(resumenZona.frecuencia)} · '
-                '${resumenZona.tipoPredominante} · '
-                'Causa ${resumenZona.causaPrincipal}',
-                style: theme.textTheme.bodySmall,
-              ),
-          ],
-        ),
-      ),
+  Widget _panelZonaEnHoja() {
+    return PanelZona(
+      lineas: _resumenZona?.lineasCortas ?? const [],
+      cargando: _cargandoResumenZona,
+      error: _errorResumenZona,
+      onCerrar: () => setState(() => _panelZonaCerrado = true),
     );
   }
 
@@ -2977,9 +2963,7 @@ class _ConexionPageState extends State<ConexionPage>
                                 style: Theme.of(context).textTheme.bodySmall,
                               ),
                             const SizedBox(height: 4),
-                            Text(
-                              'Frecuencia: ${_miles(resumenZona.frecuencia)} siniestros cercanos',
-                            ),
+                            Text(resumenZona.textoFrecuencia),
                             Text(
                               'Tipo predominante: ${resumenZona.tipoPredominante}',
                             ),
@@ -2988,8 +2972,8 @@ class _ConexionPageState extends State<ConexionPage>
                             ),
                             Text(
                               resumenZona.horariosMayorRiesgo.isEmpty
-                                  ? 'Horarios de mayor riesgo: sin datos disponibles.'
-                                  : 'Horarios de mayor riesgo: ${resumenZona.horariosMayorRiesgo.join(', ')}',
+                                  ? 'Horarios con más siniestros: sin datos disponibles.'
+                                  : 'Horarios con más siniestros: ${resumenZona.horariosMayorRiesgo.join(', ')}',
                             ),
                           ],
                         ),
@@ -3031,7 +3015,9 @@ class _ConexionPageState extends State<ConexionPage>
                   if (_modoIndice)
                     ChoiceChip(
                       label: Text(
-                        _tipoDiaIndice == 'laboral' ? 'Día laboral' : 'Fin de semana',
+                        _tipoDiaIndice == 'laboral'
+                            ? 'Día laboral'
+                            : 'Fin de semana',
                       ),
                       selected: true,
                       onSelected: (_) {

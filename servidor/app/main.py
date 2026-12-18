@@ -524,17 +524,66 @@ def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025))
         conn.close()
 
 
+# Misma regla que usa cuadras_pintadas para contar los siniestros de una cuadra:
+# así la frecuencia del panel coincide con el número del título de la cuadra.
+DISTANCIA_CUADRA_METROS = 22
+
+
+def zona_resumen_sql(
+        cuadra_id: int | None, lng: float, lat: float, radio_m: int
+) -> tuple[str, tuple, str]:
+        """Consulta de los siniestros que forman la zona del panel.
+
+        Devuelve (sql, parámetros, alcance). Con cuadra_id la zona es la cuadra
+        tocada; sin ella, un círculo de radio_m alrededor del punto.
+        """
+        if cuadra_id is not None:
+                return (
+                        """
+                        SELECT s.*
+                        FROM cuadras_rm c
+                        JOIN siniestros s
+                          ON s.geom && ST_Expand(c.geom, 0.00028)
+                         AND ST_DWithin(c.geom::geography, s.geom::geography, %s)
+                        WHERE c.id = %s
+                        """,
+                        (DISTANCIA_CUADRA_METROS, cuadra_id),
+                        "cuadra",
+                )
+        return (
+                """
+                SELECT *
+                FROM siniestros s
+                WHERE ST_DWithin(
+                    s.geom::geography,
+                    ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                    %s
+                )
+                """,
+                (lng, lat, radio_m),
+                "radio",
+        )
+
+
 @app.get("/siniestros/zona/resumen")
 def siniestros_zona_resumen(
         lng: float,
         lat: float,
         radio_m: int = Query(default=500, ge=100, le=5000),
+        cuadra_id: int | None = Query(default=None, ge=1),
 ) -> dict:
-        """Resumen local alrededor de un punto para panel informativo de zona."""
+        """Resumen de siniestros para el panel informativo de zona.
+
+        Con cuadra_id resume los siniestros de esa cuadra (los mismos que cuenta
+        su título); sin ella, los que hay a menos de radio_m del punto.
+        """
         if lng < -180 or lng > 180:
                 return _paso("filtro", "Longitud fuera de rango.")
         if lat < -90 or lat > 90:
                 return _paso("filtro", "Latitud fuera de rango.")
+
+        zona_sql, params, alcance = zona_resumen_sql(cuadra_id, lng, lat, radio_m)
+        filtros = {"lng": lng, "lat": lat, "radio_m": radio_m, "cuadra_id": cuadra_id}
 
         try:
                 conn = psycopg.connect(conninfo())
@@ -546,52 +595,49 @@ def siniestros_zona_resumen(
                         cur.execute("SET statement_timeout = '20s'")
                         try:
                                 cur.execute(
-                                        """
-                                        WITH zona AS (
-                                            SELECT *
-                                            FROM siniestros s
-                                            WHERE ST_DWithin(
-                                                s.geom::geography,
-                                                ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                                                %s
-                                            )
-                                        )
-                                        SELECT COUNT(*)::int AS total
+                                        f"""
+                                        WITH zona AS ({zona_sql})
+                                        SELECT COUNT(*)::int AS total,
+                                               (SELECT MIN(anio) FROM siniestros)::int AS anio_desde,
+                                               (SELECT MAX(anio) FROM siniestros)::int AS anio_hasta
                                         FROM zona
                                         """,
-                                        (lng, lat, radio_m),
+                                        params,
                                 )
                         except psycopg.errors.UndefinedTable:
                                 conn.rollback()
                                 return _paso(
                                         "tabla",
-                                        "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql y servidor/scripts/cargar_siniestros.py.",
+                                        "Falta la tabla siniestros o cuadras_rm. Ejecutá servidor/sql/002_siniestros.sql y servidor/scripts/cargar_siniestros.py.",
                                 )
 
-                        total = (cur.fetchone() or {}).get("total") or 0
+                        fila = cur.fetchone() or {}
+                        total = fila.get("total") or 0
+                        base = {
+                                "ok": True,
+                                "paso": "listo",
+                                "filtros": filtros,
+                                "alcance": alcance,
+                                "anio_desde": fila.get("anio_desde"),
+                                "anio_hasta": fila.get("anio_hasta"),
+                                "frecuencia": total,
+                        }
                         if total == 0:
                                 return {
-                                        "ok": True,
-                                        "paso": "listo",
-                                        "detalle": "Sin siniestros en el radio consultado.",
-                                        "filtros": {"lng": lng, "lat": lat, "radio_m": radio_m},
-                                        "frecuencia": 0,
+                                        **base,
+                                        "detalle": (
+                                                "Sin siniestros en la cuadra."
+                                                if alcance == "cuadra"
+                                                else "Sin siniestros en el radio consultado."
+                                        ),
                                         "tipo_predominante": "Sin datos",
                                         "causa_principal": "Sin datos",
                                         "horarios_mayor_riesgo": [],
                                 }
 
                         cur.execute(
-                                """
-                                WITH zona AS (
-                                    SELECT *
-                                    FROM siniestros s
-                                    WHERE ST_DWithin(
-                                        s.geom::geography,
-                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                                        %s
-                                    )
-                                )
+                                f"""
+                                WITH zona AS ({zona_sql})
                                 SELECT COALESCE(NULLIF(tipo_siniestro, ''), 'Sin tipo') AS tipo,
                                              COUNT(*)::int AS n
                                 FROM zona
@@ -599,21 +645,13 @@ def siniestros_zona_resumen(
                                 ORDER BY n DESC
                                 LIMIT 1
                                 """,
-                                (lng, lat, radio_m),
+                                params,
                         )
                         tipo_row = cur.fetchone() or {}
 
                         cur.execute(
-                                """
-                                WITH zona AS (
-                                    SELECT *
-                                    FROM siniestros s
-                                    WHERE ST_DWithin(
-                                        s.geom::geography,
-                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                                        %s
-                                    )
-                                )
+                                f"""
+                                WITH zona AS ({zona_sql})
                                 SELECT COALESCE(NULLIF(causa_nueva, ''), NULLIF(causa, ''), 'Sin causa') AS causa,
                                              COUNT(*)::int AS n
                                 FROM zona
@@ -621,21 +659,13 @@ def siniestros_zona_resumen(
                                 ORDER BY n DESC
                                 LIMIT 1
                                 """,
-                                (lng, lat, radio_m),
+                                params,
                         )
                         causa_row = cur.fetchone() or {}
 
                         cur.execute(
-                                """
-                                WITH zona AS (
-                                    SELECT *
-                                    FROM siniestros s
-                                    WHERE ST_DWithin(
-                                        s.geom::geography,
-                                        ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                                        %s
-                                    )
-                                ), franjas AS (
+                                f"""
+                                WITH zona AS ({zona_sql}), franjas AS (
                                     SELECT CASE
                                                      WHEN hora_aprox BETWEEN 6 AND 11 THEN '06_11 (manana)'
                                                      WHEN hora_aprox BETWEEN 12 AND 17 THEN '12_17 (tarde)'
@@ -650,16 +680,17 @@ def siniestros_zona_resumen(
                                 ORDER BY n DESC, franja
                                 LIMIT 2
                                 """,
-                                (lng, lat, radio_m),
+                                params,
                         )
                         horarios = cur.fetchall()
 
                         return {
-                                "ok": True,
-                                "paso": "listo",
-                                "detalle": "Resumen de siniestros en zona local.",
-                                "filtros": {"lng": lng, "lat": lat, "radio_m": radio_m},
-                                "frecuencia": total,
+                                **base,
+                                "detalle": (
+                                        "Resumen de siniestros de la cuadra."
+                                        if alcance == "cuadra"
+                                        else "Resumen de siniestros en zona local."
+                                ),
                                 "tipo_predominante": tipo_row.get("tipo") or "Sin tipo",
                                 "causa_principal": causa_row.get("causa") or "Sin causa",
                                 "horarios_mayor_riesgo": horarios,

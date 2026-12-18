@@ -149,6 +149,7 @@ def feature_cuadra(
     lng: float,
     lat: float,
     geometria: dict,
+    cuadra_id: int | None = None,
 ) -> dict:
     nivel, rotulo = _nivel(fallecidos, cantidad)
     achurado = cantidad > 0 and con_muertos / cantidad > 0.70
@@ -163,6 +164,7 @@ def feature_cuadra(
         "geometry": geometria,
         "properties": {
             "agrupado": True,
+            "cuadra_id": cuadra_id,
             "cantidad": cantidad,
             "fallecidos": fallecidos,
             "con_muertos": con_muertos,
@@ -313,7 +315,7 @@ def _leer(conn: psycopg.Connection, total: int, tabla: str) -> MapaCuadras:
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""
-            SELECT cantidad, con_muertos, fallecidos, area_m2, lng, lat,
+            SELECT id, cantidad, con_muertos, fallecidos, area_m2, lng, lat,
                    min_lng, min_lat, max_lng, max_lat, geom_json
             FROM {tabla}
             WHERE geom_json IS NOT NULL
@@ -337,6 +339,7 @@ def _leer(conn: psycopg.Connection, total: int, tabla: str) -> MapaCuadras:
                 lng=float(fila["lng"]),
                 lat=float(fila["lat"]),
                 geometria=geometria,
+                cuadra_id=int(fila["id"]),
             )
             mapa.agregar(
                 feature,

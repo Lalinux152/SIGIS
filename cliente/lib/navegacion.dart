@@ -265,7 +265,12 @@ double distanciaAPolilineaMetros(
     return double.infinity;
   }
   if (coordenadas.length == 1) {
-    return distanciaMetros(lng, lat, coordenadas.first[0], coordenadas.first[1]);
+    return distanciaMetros(
+      lng,
+      lat,
+      coordenadas.first[0],
+      coordenadas.first[1],
+    );
   }
   var minima = double.infinity;
   for (var i = 0; i < coordenadas.length - 1; i++) {
@@ -308,11 +313,7 @@ double distanciaASegmentoMetros(
   return distanciaMetros(lng, lat, qlng, qlat);
 }
 
-double distanciaARutaMetros(
-  double lng,
-  double lat,
-  List<TramoColor> tramos,
-) {
+double distanciaARutaMetros(double lng, double lat, List<TramoColor> tramos) {
   var minima = double.infinity;
   for (final tramo in tramos) {
     final d = distanciaAPolilineaMetros(lng, lat, tramo.coordenadas);
@@ -377,10 +378,9 @@ String mensajeAlertaVelocidad(int kmh, String calle, int limiteKmh) =>
 const radioAvisoUrbanoMetros = 400.0;
 const radioAvisoRuralMetros = 1500.0;
 
-double radioAvisoMetros(String zona) =>
-    zona == 'rural' || zona == 'autopista'
-        ? radioAvisoRuralMetros
-        : radioAvisoUrbanoMetros;
+double radioAvisoMetros(String zona) => zona == 'rural' || zona == 'autopista'
+    ? radioAvisoRuralMetros
+    : radioAvisoUrbanoMetros;
 
 /// Dos tramos de riesgo separados por menos que esto se avisan como una sola
 /// zona, para no encadenar avisos cada pocos segundos.
@@ -396,12 +396,7 @@ class _Proyeccion {
   final double t;
 }
 
-_Proyeccion _proyectar(
-  double lng,
-  double lat,
-  List<double> a,
-  List<double> b,
-) {
+_Proyeccion _proyectar(double lng, double lat, List<double> a, List<double> b) {
   final midLat = ((a[1] + b[1]) / 2) * math.pi / 180;
   const mPorGradoLat = 111320.0;
   final mPorGradoLng = 111320.0 * math.cos(midLat);
@@ -429,11 +424,7 @@ _Proyeccion _proyectar(
 ///
 /// Los tramos vienen del servidor en orden de recorrido y cada uno empieza
 /// donde termina el anterior.
-double? avanceSobreRutaMetros(
-  double lng,
-  double lat,
-  List<TramoColor> tramos,
-) {
+double? avanceSobreRutaMetros(double lng, double lat, List<TramoColor> tramos) {
   var acumulado = 0.0;
   var mejorDistancia = double.infinity;
   double? mejorAvance;
@@ -568,10 +559,7 @@ int _prioridadRiesgo(String nivel) {
   return 0;
 }
 
-bool fueraDeRuta({
-  required double distanciaMetros,
-  double umbralMetros = 75,
-}) {
+bool fueraDeRuta({required double distanciaMetros, double umbralMetros = 75}) {
   return distanciaMetros > umbralMetros;
 }
 
@@ -888,8 +876,13 @@ class BannerManiobra extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        recalculando ? 'Calculando una ruta nueva…' : paso.instruccion,
-                        style: const TextStyle(color: Colors.white, fontSize: 16),
+                        recalculando
+                            ? 'Calculando una ruta nueva…'
+                            : paso.instruccion,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                        ),
                       ),
                       if (!recalculando && paso.calle.isNotEmpty)
                         Text(
@@ -910,7 +903,12 @@ class BannerManiobra extends StatelessWidget {
             borderRadius: BorderRadius.circular(14),
             elevation: alto ? 6 : 2,
             child: Padding(
-              padding: EdgeInsets.fromLTRB(14, alto ? 12 : 10, 14, alto ? 12 : 10),
+              padding: EdgeInsets.fromLTRB(
+                14,
+                alto ? 12 : 10,
+                14,
+                alto ? 12 : 10,
+              ),
               child: Row(
                 children: [
                   Icon(
@@ -984,6 +982,7 @@ class HojaRuta extends StatelessWidget {
     this.vozActiva = true,
     this.onAlternarVoz,
     this.recalculando = false,
+    this.panelZona,
   });
 
   final List<OpcionRuta> opciones;
@@ -1001,11 +1000,18 @@ class HojaRuta extends StatelessWidget {
   final VoidCallback? onAlternarVoz;
   final bool recalculando;
 
+  /// Panel de zona (resumen de la cuadra tocada). Va dentro de la hoja para no
+  /// tapar el mapa arriba; al cerrar la hoja se oculta y queda tiempo y km.
+  final Widget? panelZona;
+
   @override
   Widget build(BuildContext context) {
     final elegida = opciones.isEmpty
         ? null
         : opciones[seleccion.clamp(0, opciones.length - 1)];
+    final contenido = navegando && elegida != null
+        ? _enCurso(context, elegida)
+        : _eleccion(context, elegida);
     return Material(
       elevation: 12,
       shadowColor: const Color(0x330E6B57),
@@ -1020,10 +1026,15 @@ class HojaRuta extends StatelessWidget {
             AsaPanel(abierto: abierto, onAlternar: onAlternar),
             if (!abierto)
               _resumenCerrado(elegida)
-            else if (navegando && elegida != null)
-              _enCurso(context, elegida)
             else
-              _eleccion(context, elegida),
+              // Con el panel de zona la hoja crece: se limita su alto para que
+              // siempre quede mapa a la vista, y lo que sobra se desplaza.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.62,
+                ),
+                child: SingleChildScrollView(child: contenido),
+              ),
           ],
         ),
       ),
@@ -1031,12 +1042,14 @@ class HojaRuta extends StatelessWidget {
   }
 
   Widget _resumenCerrado(OpcionRuta? elegida) {
-    final titulo = navegando ? 'En ruta' : 'Elige cómo llegar';
-    final detalle = elegida == null
-        ? (error ?? (cargando ? 'Calculando rutas…' : 'Sin ruta'))
-        : '${elegida.etiqueta} · ${textoDuracion(elegida.duracionSegundos)}';
     return Text(
-      '$titulo · $detalle',
+      textoHojaCerrada(
+        elegida: elegida,
+        navegando: navegando,
+        llegada: llegada,
+        error: error,
+        cargando: cargando,
+      ),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: const TextStyle(
@@ -1092,9 +1105,7 @@ class HojaRuta extends StatelessWidget {
           const SizedBox(height: 8),
           Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
           const SizedBox(height: 8),
-          AvisoLimiteRiesgo(
-            texto: avisoRiesgoDeRuta(elegida.rol),
-          ),
+          AvisoLimiteRiesgo(texto: avisoRiesgoDeRuta(elegida.rol)),
           const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
@@ -1114,6 +1125,7 @@ class HojaRuta extends StatelessWidget {
             ),
           ),
         ],
+        if (panelZona != null) ...[const SizedBox(height: 10), panelZona!],
       ],
     );
   }
@@ -1153,6 +1165,7 @@ class HojaRuta extends StatelessWidget {
             style: const TextStyle(color: colorAlto),
           ),
         ],
+        if (panelZona != null) ...[const SizedBox(height: 10), panelZona!],
         const SizedBox(height: 12),
         Row(
           children: [
@@ -1176,6 +1189,145 @@ class HojaRuta extends StatelessWidget {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// Lo que queda a la vista con la hoja de ruta cerrada: solo tiempo y km (y la
+/// hora de llegada mientras se navega), para tapar lo menos posible del mapa.
+String textoHojaCerrada({
+  required OpcionRuta? elegida,
+  required bool navegando,
+  String? llegada,
+  String? error,
+  bool cargando = false,
+}) {
+  if (elegida == null) {
+    return error ?? (cargando ? 'Calculando rutas…' : 'Sin ruta');
+  }
+  final partes = [
+    textoDuracion(elegida.duracionSegundos),
+    textoDistancia(elegida.distanciaMetros),
+    if (navegando && llegada != null) 'llegada $llegada',
+  ];
+  return partes.join(' · ');
+}
+
+/// Primera línea del panel de zona. Con una cuadra, la frecuencia es la misma
+/// cifra del título de esa cuadra; sin ella, los siniestros de un círculo.
+String textoFrecuenciaZona({
+  required int frecuencia,
+  required String alcance,
+  int? radioMetros,
+  int? anioDesde,
+  int? anioHasta,
+}) {
+  final cuantos = frecuencia == 1
+      ? '1 siniestro'
+      : '${_conPuntos(frecuencia)} siniestros';
+  final donde = alcance == 'cuadra'
+      ? 'en esta cuadra'
+      : 'a menos de ${radioMetros ?? 500} m';
+  final periodo = anioDesde == null || anioHasta == null
+      ? ''
+      : anioDesde == anioHasta
+      ? ' ($anioDesde)'
+      : ' ($anioDesde–$anioHasta)';
+  return 'Frecuencia: $cuantos $donde$periodo';
+}
+
+/// Franja horaria del servidor (`12_17 (tarde)`) en palabras.
+String textoHorarioZona(String franja) {
+  final clave = franja.split(' ').first;
+  return switch (clave) {
+    '06_11' => 'mañana (6 a 12 h)',
+    '12_17' => 'tarde (12 a 18 h)',
+    '18_21' => 'noche (18 a 22 h)',
+    '22_05' => 'madrugada (22 a 6 h)',
+    _ => franja,
+  };
+}
+
+String _conPuntos(int valor) {
+  final texto = valor.abs().toString();
+  final buffer = StringBuffer(valor < 0 ? '-' : '');
+  for (var i = 0; i < texto.length; i++) {
+    if (i > 0 && (texto.length - i) % 3 == 0) {
+      buffer.write('.');
+    }
+    buffer.write(texto[i]);
+  }
+  return buffer.toString();
+}
+
+/// Panel de zona dentro de la hoja de ruta: resumen de la cuadra tocada.
+class PanelZona extends StatelessWidget {
+  const PanelZona({
+    super.key,
+    this.lineas = const [],
+    this.cargando = false,
+    this.error,
+    this.onCerrar,
+  });
+
+  final List<String> lineas;
+  final bool cargando;
+  final String? error;
+  final VoidCallback? onCerrar;
+
+  static const ayuda =
+      'Toca una cuadra del mapa para ver cuántos siniestros tuvo, '
+      'el tipo y la causa más frecuentes.';
+
+  @override
+  Widget build(BuildContext context) {
+    final chica = Theme.of(context).textTheme.bodySmall;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(10, 6, 4, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF2F7F5),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFD8E5DF)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.info_outline, size: 16, color: colorSigis),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Panel de zona',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              if (onCerrar != null)
+                IconButton(
+                  tooltip: 'Cerrar panel de zona',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 32,
+                    minHeight: 32,
+                  ),
+                  onPressed: onCerrar,
+                  icon: const Icon(Icons.close, size: 18, color: colorSigis),
+                ),
+            ],
+          ),
+          if (cargando)
+            Text('Consultando información de la zona…', style: chica)
+          else if (error != null)
+            Text(error!, style: chica)
+          else if (lineas.isEmpty)
+            Text(ayuda, style: chica)
+          else
+            for (final linea in lineas) Text(linea, style: chica),
+        ],
+      ),
     );
   }
 }

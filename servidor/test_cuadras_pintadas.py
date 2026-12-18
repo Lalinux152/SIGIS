@@ -102,3 +102,17 @@ def test_una_vista_amplia_no_manda_el_geojson():
     assert cuerpo["geojson"]["features"] == []
     assert cuerpo["en_vista"] == MAX_CUADRAS_VISTA + 1
     assert "Acercá el mapa" in cuerpo["aviso"]
+
+
+def test_la_cuadra_lleva_su_id_para_pedir_el_resumen():
+    feature = feature_cuadra(
+        cantidad=3,
+        fallecidos=0,
+        con_muertos=0,
+        area_m2=10_000,
+        lng=-70.6,
+        lat=-33.4,
+        geometria=_cuadrado(-70.6, -33.4),
+        cuadra_id=4471,
+    )
+    assert feature["properties"]["cuadra_id"] == 4471
