@@ -68,6 +68,25 @@ TABLA_INDICE_HISTORICO = "indice_tramo_ventana_rm"
 TABLA_INDICE_HIBRIDO = "indice_hibrido_tramo_ventana_rm"
 FUENTES_INDICE = {"hibrido", "historico"}
 
+# Tipo y zona predominantes por tramo (sql/025_perfil_siniestro_tramo_rm.sql).
+TABLA_TIPO_TRAMO = "perfil_siniestro_tramo_rm"
+# Filtro ?tipo= de /indice -> valor de tipo_conaset.
+TIPOS_SINIESTRO = {
+    "colision": "COLISION",
+    "choque": "CHOQUE",
+    "atropello": "ATROPELLO",
+    "volcadura": "VOLCADURA",
+    "caida": "CAIDA",
+    "incendio": "INCENDIO",
+    "otro": "OTRO TIPO",
+}
+
+
+def _existe_tabla(cur: psycopg.Cursor, nombre: str) -> bool:
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL AS existe", (nombre,))
+    fila = cur.fetchone()
+    return bool(fila["existe"] if isinstance(fila, dict) else fila[0])
+
 
 def _tabla_indice(cur: psycopg.Cursor, fuente: str) -> tuple[str, str]:
     """Tabla a consultar y fuente efectiva. Si falta la híbrida, usa Fase 1."""
@@ -660,14 +679,30 @@ def indice_tramos(
     norte: float = 85,
     limit: int = Query(default=5000, ge=1, le=20000),
     fuente: str = Query(default="hibrido", description="hibrido (Fase 1 + pronóstico ML) o historico (Fase 1)"),
+    tipo: str | None = Query(
+        default=None,
+        description="Solo tramos donde predomina este tipo: colision, choque, atropello, volcadura, caida, incendio u otro.",
+    ),
 ) -> dict:
-    """GeoJSON de tramos con indice de riesgo para una ventana temporal."""
+    """GeoJSON de tramos con indice de riesgo para una ventana temporal.
+
+    Cada tramo trae además su tipo de siniestro predominante (2022-2025).
+    """
     tipo_dia = (tipo_dia or "").strip().lower()
     franja_horaria = (franja_horaria or "").strip().lower()
     nivel = _filtro_comuna(nivel)
     fuente = (fuente or "").strip().lower()
     if fuente not in FUENTES_INDICE:
         return _paso("filtro", "fuente invalida. Usá: hibrido o historico.")
+    tipo = (tipo or "").strip().lower() or None
+    tipo_valor = None
+    if tipo is not None:
+        tipo_valor = TIPOS_SINIESTRO.get(tipo)
+        if tipo_valor is None:
+            return _paso(
+                "filtro",
+                "tipo invalido. Usá: " + ", ".join(TIPOS_SINIESTRO) + ".",
+            )
 
     alias_franja = {
         "manana": "06_11",
@@ -720,16 +755,38 @@ def indice_tramos(
                 else "'historico'::text AS fuente, NULL::float8 AS indice_dinamico_0_1, "
                 "NULL::text AS periodo_pronostico, i.nivel_4 AS nivel_4_fase1"
             )
+            # Tipo predominante: si falta la tabla, el mapa sigue andando sin él.
+            if _existe_tabla(cur, TABLA_TIPO_TRAMO):
+                join_tipo = f"LEFT JOIN {TABLA_TIPO_TRAMO} ts ON ts.tramo_id = i.tramo_id"
+                columnas_tipo = (
+                    "ts.tipo_predominante, ts.tipo_predominante_n, "
+                    "ts.siniestros_total AS siniestros_total_tramo"
+                )
+            elif tipo_valor is not None:
+                return _paso(
+                    "tabla",
+                    "Falta la tabla perfil_siniestro_tramo_rm. Ejecutá servidor/sql/025_perfil_siniestro_tramo_rm.sql.",
+                )
+            else:
+                join_tipo = ""
+                columnas_tipo = (
+                    "NULL::text AS tipo_predominante, NULL::int AS tipo_predominante_n, "
+                    "NULL::int AS siniestros_total_tramo"
+                )
+            filtro_tipo = "AND ts.tipo_predominante = %s" if tipo_valor is not None else ""
+            params_tipo = (tipo_valor,) if tipo_valor is not None else ()
             try:
                 cur.execute(
                     f"""
                     SELECT COUNT(*)::int AS total
-                    FROM {tabla}
-                    WHERE tipo_dia = %s
-                      AND franja_horaria = %s
-                      AND (%s::text IS NULL OR nivel_4 = %s OR nivel_3 = %s)
+                    FROM {tabla} i
+                    {join_tipo}
+                    WHERE i.tipo_dia = %s
+                      AND i.franja_horaria = %s
+                      AND (%s::text IS NULL OR i.nivel_4 = %s OR i.nivel_3 = %s)
+                      {filtro_tipo}
                     """,
-                                        (tipo_dia, franja_codigo, nivel, nivel, nivel),
+                    (tipo_dia, franja_codigo, nivel, nivel, nivel, *params_tipo),
                 )
             except psycopg.errors.UndefinedTable:
                 conn.rollback()
@@ -757,13 +814,16 @@ def indice_tramos(
                         i.nivel_4,
                         i.nivel_3,
                         {extra},
+                        {columnas_tipo},
                         ST_AsGeoJSON(v.geom)::text AS geom_json
                     FROM {tabla} i
                     JOIN red_vial_osm_rm_clasificada v
                       ON v.id = i.tramo_id
+                    {join_tipo}
                     WHERE i.tipo_dia = %s
                       AND i.franja_horaria = %s
                       AND (%s::text IS NULL OR i.nivel_4 = %s OR i.nivel_3 = %s)
+                      {filtro_tipo}
                       AND v.geom && ST_MakeEnvelope(%s, %s, %s, %s, 4326)
                     ORDER BY i.indice_0_1 DESC
                     LIMIT %s
@@ -774,6 +834,7 @@ def indice_tramos(
                         nivel,
                         nivel,
                         nivel,
+                        *params_tipo,
                         caja[0],
                         caja[1],
                         caja[2],
@@ -801,6 +862,7 @@ def indice_tramos(
                     "tipo_dia": tipo_dia,
                     "franja_horaria": franja_codigo,
                     "nivel": nivel,
+                    "tipo": tipo,
                     "limit": limit,
                     "fuente": fuente_usada,
                 },

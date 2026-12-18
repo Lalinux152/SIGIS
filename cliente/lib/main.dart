@@ -72,6 +72,27 @@ String resolverApiBase() {
 
 const _apiPorCable = 'http://127.0.0.1:8000';
 
+/// Cuánto se espera la ubicación antes de usar la última conocida.
+const esperaMaximaUbicacion = Duration(seconds: 10);
+
+/// Respaldo cuando el GPS no responde a tiempo: primero la posición que llegó
+/// durante la navegación, después el último origen tomado del GPS.
+Lugar? ultimaUbicacionConocida({geo.Position? viva, Lugar? origenGps}) {
+  if (viva != null) {
+    return Lugar(
+      nombre: 'Tu ubicación',
+      detalle: 'Última ubicación conocida',
+      lng: viva.longitude,
+      lat: viva.latitude,
+      esAqui: true,
+    );
+  }
+  if (origenGps != null && origenGps.esAqui) {
+    return origenGps;
+  }
+  return null;
+}
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   if (tokenMapboxValido(accessToken)) {
@@ -332,6 +353,8 @@ class _ConexionPageState extends State<ConexionPage>
   int _pedidoResumenZona = 0;
   String _tipoDiaIndice = 'laboral';
   String _franjaIndice = '06_11';
+  // Tipo de siniestro predominante para filtrar la capa; null = todos.
+  String? _tipoIndice;
   String? _seleccionTitulo;
   String? _seleccionDetalle;
   MapboxMap? _mapa;
@@ -402,7 +425,8 @@ class _ConexionPageState extends State<ConexionPage>
   int _lecturasFueraRuta = 0;
   DateTime? _ultimoRecalculo;
   AlertaZonaRiesgo? _alertaRiesgoVista;
-  int? _ultimoTramoRiesgoAvisado;
+  // Zonas ya avisadas en esta ruta: un solo aviso por zona (PR11 del piloto).
+  final Set<int> _zonasRiesgoAvisadas = {};
   int _pasoAnunciado = -1;
   final Set<String> _avisosProximidadPaso = {};
 
@@ -964,6 +988,7 @@ class _ConexionPageState extends State<ConexionPage>
         queryParameters: {
           'tipo_dia': _tipoDiaIndice,
           'franja_horaria': _franjaIndice,
+          'tipo': ?_tipoIndice,
           'oeste': oeste.toString(),
           'sur': sur.toString(),
           'este': este.toString(),
@@ -1497,7 +1522,9 @@ class _ConexionPageState extends State<ConexionPage>
     final siniestros = propiedades['siniestros_n']?.toString() ?? '0';
     setState(() {
       _seleccionTitulo = 'Indice $indice · $nivel';
-      _seleccionDetalle = 'Clase $clase · siniestros $siniestros';
+      _seleccionDetalle =
+          'Clase $clase · siniestros $siniestros\n'
+          '${lineaTipoPredominante(propiedades)}';
     });
   }
 
@@ -1798,11 +1825,15 @@ class _ConexionPageState extends State<ConexionPage>
         }
         return null;
       }
+      // Sin límite, en la web se esperaba hasta un día: en un notebook sin GPS
+      // «Cómo llegar» quedaba 2 minutos o más sin respuesta. El límite va del
+      // lado de Dart porque timeLimit de geolocator_web (4.2.0) confunde
+      // microsegundos con milisegundos.
       final pos = await geo.Geolocator.getCurrentPosition(
         locationSettings: const geo.LocationSettings(
           accuracy: geo.LocationAccuracy.medium,
         ),
-      );
+      ).timeout(esperaMaximaUbicacion);
       final lugar = Lugar(
         nombre: 'Tu ubicación',
         detalle: 'Ubicación del dispositivo',
@@ -1812,6 +1843,19 @@ class _ConexionPageState extends State<ConexionPage>
       );
       await _mostrarPuck();
       return lugar;
+    } on TimeoutException {
+      // Se usa la última ubicación conocida en esta sesión, si la hay.
+      final conocida = ultimaUbicacionConocida(
+        viva: _posicionViva,
+        origenGps: _origenNav,
+      );
+      if (conocida == null && mounted) {
+        setState(() {
+          _errorRuta =
+              'La ubicación tardó demasiado. Escribe desde dónde sales o inténtalo de nuevo.';
+        });
+      }
+      return conocida;
     } catch (error) {
       if (mounted) {
         setState(() => _errorRuta = 'No pude leer la ubicación. $error');
@@ -2017,7 +2061,7 @@ class _ConexionPageState extends State<ConexionPage>
       _recalculando = false;
       _lecturasFueraRuta = 0;
       _alertaRiesgoVista = null;
-      _ultimoTramoRiesgoAvisado = null;
+      _zonasRiesgoAvisadas.clear();
       _pasoAnunciado = -1;
       _avisosProximidadPaso.clear();
     });
@@ -2207,7 +2251,7 @@ class _ConexionPageState extends State<ConexionPage>
         _pasoAnunciado = -1;
         _avisosProximidadPaso.clear();
         _alertaRiesgoVista = null;
-        _ultimoTramoRiesgoAvisado = null;
+        _zonasRiesgoAvisadas.clear();
         _origenNav = Lugar(
           nombre: 'Tu ubicación',
           detalle: 'Posición actual',
@@ -2259,7 +2303,9 @@ class _ConexionPageState extends State<ConexionPage>
     if (elegida == null || elegida.tramos.isEmpty || _recalculando) {
       return;
     }
-    final zona = zonaRiesgoCercana(lng, lat, elegida.tramos);
+    // Avisa con el radio de la zona: 400 m en ciudad, 1,5 km en zona rural y
+    // autopista, medido por la ruta y solo hacia adelante.
+    final zona = zonaRiesgoAdelante(lng, lat, elegida.tramos);
     if (!mounted) {
       return;
     }
@@ -2270,16 +2316,19 @@ class _ConexionPageState extends State<ConexionPage>
       }
       return;
     }
-    if (_alertaRiesgoVista?.indiceTramo != zona.indiceTramo ||
-        _alertaRiesgoVista?.nivel != zona.nivel) {
+    final vista = _alertaRiesgoVista;
+    if (vista == null ||
+        vista.indiceTramo != zona.indiceTramo ||
+        vista.nivel != zona.nivel ||
+        distanciaZonaRiesgo(vista.distanciaMetros) !=
+            distanciaZonaRiesgo(zona.distanciaMetros)) {
       setState(() => _alertaRiesgoVista = zona);
     }
-    // Un solo aviso por tramo: en el piloto, repetirlo a los 40 s en el mismo
+    // Un solo aviso por zona: en el piloto, repetirlo a los 40 s en el mismo
     // tramo molestó y aumentó la tensión.
-    if (_ultimoTramoRiesgoAvisado == zona.indiceTramo) {
+    if (!_zonasRiesgoAvisadas.add(zona.indiceTramo)) {
       return;
     }
-    _ultimoTramoRiesgoAvisado = zona.indiceTramo;
     final mensaje = mensajeAlertaRiesgo(zona.nivel);
     await publicarAlertaRiesgo(
       nivel: zona.nivel,
@@ -2755,7 +2804,8 @@ class _ConexionPageState extends State<ConexionPage>
         ? (_errorIndice ??
               (_indiceTotal == null
                   ? 'Cargando riesgo de tramos...'
-                  : 'Riesgo de ${_miles(_indiceDevueltos ?? 0)} tramos en esta vista · ${textoFranja(_franjaIndice)}.'))
+                  : 'Riesgo de ${_miles(_indiceDevueltos ?? 0)} tramos en esta vista · ${textoFranja(_franjaIndice)}'
+                        '${_tipoIndice == null ? '' : ' · donde más ocurre: ${tiposSiniestro[_tipoIndice]}'}.'))
         : (_errorMarcas ??
               (marcas == null
                   ? 'Cargando siniestros cercanos...'
@@ -3014,6 +3064,37 @@ class _ConexionPageState extends State<ConexionPage>
                       child: Chip(
                         avatar: const Icon(Icons.schedule, size: 18),
                         label: Text(textoFranja(_franjaIndice)),
+                      ),
+                    ),
+                  if (_modoIndice)
+                    // Capa por tipo de siniestro predominante (anteproyecto
+                    // 4.2): deja solo los tramos donde más ocurre ese tipo.
+                    PopupMenuButton<String>(
+                      initialValue: _tipoIndice ?? 'todos',
+                      onSelected: (valor) {
+                        setState(() {
+                          _tipoIndice = valor == 'todos' ? null : valor;
+                        });
+                        _cargarIndice();
+                      },
+                      itemBuilder: (context) => [
+                        const PopupMenuItem(
+                          value: 'todos',
+                          child: Text('Todos los tipos'),
+                        ),
+                        for (final tipo in tiposSiniestro.entries)
+                          PopupMenuItem(
+                            value: tipo.key,
+                            child: Text(tipo.value),
+                          ),
+                      ],
+                      child: Chip(
+                        avatar: const Icon(Icons.car_crash_outlined, size: 18),
+                        label: Text(
+                          _tipoIndice == null
+                              ? 'Todos los tipos'
+                              : tiposSiniestro[_tipoIndice]!,
+                        ),
                       ),
                     ),
                   FilledButton(

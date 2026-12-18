@@ -123,6 +123,7 @@ Parámetros:
 - `franja_horaria`: `06_11`, `12_17`, `18_21`, `22_05`
 - También acepta alias: `manana`, `tarde`, `noche`, `madrugada`
 - `nivel` (opcional): `bajo`, `medio`, `moderado`, `alto`, `muy_alto`
+- `tipo` (opcional): solo tramos donde predomina ese tipo de siniestro: `colision`, `choque`, `atropello`, `volcadura`, `caida`, `incendio`, `otro`
 - `oeste`, `sur`, `este`, `norte`: bbox de consulta
 - `limit`: 1..20000
 
@@ -131,6 +132,22 @@ Devuelve `FeatureCollection` de tramos (LineString/MultiLineString) con:
 - `indice_0_1`, `indice_0_100`
 - `nivel_4`, `nivel_3`
 - `clase_via_preliminar`, `siniestros_n`, etc.
+- `tipo_predominante`, `tipo_predominante_n`, `siniestros_total_tramo`: tipo de siniestro más frecuente del tramo en 2022-2025 (tabla `perfil_siniestro_tramo_rm`, `sql/025_perfil_siniestro_tramo_rm.sql`). Si la tabla no existe, vienen vacíos y el filtro `tipo` responde con error.
+
+### Perfil de siniestros por tramo (tipo y zona)
+
+`sql/025_perfil_siniestro_tramo_rm.sql` arma `perfil_siniestro_tramo_rm` con dos datos por tramo, sacados de los siniestros asignados a 30 m:
+
+- **Tipo predominante** (`tipo_conaset`): alimenta la capa del mapa por tipo (`/indice`).
+- **Zona predominante** (`urbana` o `rural`, según el campo `zona` de Carabineros): decide a qué distancia avisa la app de una zona de riesgo en la ruta (`/rutas/opciones`, campo `zona` de cada tramo). Las autopistas (`motorway`) se marcan `autopista`. La app avisa a 400 m en zona urbana y a 1,5 km en zona rural y autopista (anteproyecto: 300-500 m y 1-2 km).
+
+No se usa `clase_via_preliminar` para esto porque en `sql/004` la clase `rural` es toda vía principal (`trunk`, `primary`, `secondary`, `tertiary`) esté donde esté. De los siniestros en vías de clase `rural`, 53.788 están en zona URBANA según Carabineros y 1.830 en RURAL.
+
+Se ejecuta al final de `scripts/ejecutar_fase1_rm.sh`. Para crearla sola:
+
+```bash
+psql -d mapa -f servidor/sql/025_perfil_siniestro_tramo_rm.sql
+```
 
 ### Resumen del indice para dashboard
 
@@ -207,6 +224,7 @@ Scripts/SQL involucrados:
 - `servidor/sql/011_indice_final_tramo_ventana_rm.sql`
 - `servidor/sql/012_entorno_tramo_rm.sql`
 - `servidor/sql/013_indice_final_con_e_y_niveles_rm.sql`
+- `servidor/sql/025_perfil_siniestro_tramo_rm.sql` (tipo y zona predominantes por tramo, para la app)
 
 ## Cierre reproducible Fase 1
 

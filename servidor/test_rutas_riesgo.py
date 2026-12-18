@@ -7,6 +7,7 @@ from app.rutas_riesgo import (
     filtrar_caminos,
     muestrear,
     pintar,
+    zona_de_muestra,
     resumir_muestras,
     ruta_con_vuelta,
     textos,
@@ -139,6 +140,43 @@ class RutasRiesgoTest(unittest.TestCase):
         niveles = [grupo["nivel"] for grupo in grupos]
         self.assertIn("alto", niveles)
         self.assertGreaterEqual(len(grupos[0]["coordinates"]), 2)
+
+    def test_cada_grupo_lleva_la_zona_mas_repetida(self):
+        coordenadas = [[-70.65, -33.45], [-70.649, -33.45], [-70.648, -33.45], [-70.647, -33.45]]
+        muestras = [
+            {"s": 0, "color": "bajo", "zona": "urbana"},
+            {"s": 100, "color": "alto", "zona": "autopista"},
+            {"s": 190, "color": "alto", "zona": "autopista"},
+            {"s": 280, "color": "alto", "zona": None},
+        ]
+        grupos = pintar(coordenadas, muestras)
+        alto = next(grupo for grupo in grupos if grupo["nivel"] == "alto")
+        self.assertEqual(alto["zona"], "autopista")
+        self.assertEqual(grupos[0]["zona"], "urbana")
+
+    def test_cada_grupo_lleva_el_tipo_de_siniestro_mas_repetido(self):
+        coordenadas = [[-70.65, -33.45], [-70.649, -33.45], [-70.648, -33.45], [-70.647, -33.45]]
+        muestras = [
+            {"s": 0, "color": "bajo"},
+            {"s": 100, "color": "alto", "tipo": "ATROPELLO"},
+            {"s": 190, "color": "alto", "tipo": "ATROPELLO"},
+            {"s": 280, "color": "alto", "tipo": "COLISION"},
+        ]
+        grupos = pintar(coordenadas, muestras)
+        alto = next(grupo for grupo in grupos if grupo["nivel"] == "alto")
+        self.assertEqual(alto["tipo"], "ATROPELLO")
+        self.assertIsNone(grupos[0]["tipo"])
+
+    def test_sin_zona_conocida_el_grupo_queda_urbano(self):
+        grupos = pintar([[-70.65, -33.45], [-70.649, -33.45]], [{"s": 0, "color": "medio"}])
+        self.assertEqual(grupos[0]["zona"], "urbana")
+
+    def test_la_zona_viene_de_carabineros_y_no_de_la_clase_de_via(self):
+        # La clase 'rural' de sql/004 es cualquier vía principal (la Alameda incluida).
+        self.assertEqual(zona_de_muestra("rural", "urbana"), "urbana")
+        self.assertEqual(zona_de_muestra("rural", None), "urbana")
+        self.assertEqual(zona_de_muestra("urbana", "rural"), "rural")
+        self.assertEqual(zona_de_muestra("autopista", "urbana"), "autopista")
 
     def test_resumen_cuenta_zonas_y_promedia_el_riesgo(self):
         resumen = resumir_muestras(

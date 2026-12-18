@@ -45,6 +45,8 @@ if [[ "$SOLO_VALIDAR" != "true" ]]; then
   run_sql "$SQL_DIR/011_indice_final_tramo_ventana_rm.sql"
   run_sql "$SQL_DIR/012_entorno_tramo_rm.sql"
   run_sql "$SQL_DIR/013_indice_final_con_e_y_niveles_rm.sql"
+  # Tipo y zona predominantes por tramo: capa por tipo y radio de las alertas.
+  run_sql "$SQL_DIR/025_perfil_siniestro_tramo_rm.sql"
 fi
 
 STAMP="$(date +%Y%m%d_%H%M%S)"

@@ -21,6 +21,7 @@ RADIO_REPETICION_M = 50.0
 SEPARACION_REPETICION_M = 200.0
 RETROCESO_MAX_M = 750.0
 FACTOR_LARGO = 1.85
+TABLA_PERFIL_TRAMO = "perfil_siniestro_tramo_rm"
 
 COLORES = {
     "bajo": "bajo",
@@ -129,30 +130,80 @@ def resumir_muestras(muestras: list[dict]) -> dict:
     }
 
 
+def zona_de_muestra(clase_via: str | None, zona_carabineros: str | None) -> str:
+    """Contexto que decide el radio de aviso: autopista, rural o urbana.
+
+    La autopista sale de OSM (motorway). Rural o urbana sale de la zona que
+    registró Carabineros en los siniestros del tramo (sql/025), no de
+    clase_via_preliminar: esa clase llama 'rural' a toda vía principal.
+    """
+    if clase_via == "autopista":
+        return "autopista"
+    if zona_carabineros == "rural":
+        return "rural"
+    return "urbana"
+
+
+def _mas_repetido(valores: list[str | None], defecto: str | None) -> str | None:
+    """Valor más repetido de un grupo (sin contar vacíos); [defecto] si no hay."""
+    conteo: dict[str, int] = {}
+    for valor in valores:
+        if valor:
+            conteo[valor] = conteo.get(valor, 0) + 1
+    if not conteo:
+        return defecto
+    return max(conteo, key=lambda valor: conteo[valor])
+
+
 def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
+    """Corta la ruta en grupos de igual nivel, en orden de recorrido.
+
+    Cada grupo lleva su zona (urbana, rural o autopista), para que la app
+    decida a qué distancia avisar, y el tipo de siniestro más frecuente
+    (o None), para mostrarlo en el aviso.
+    """
     if len(coordenadas) < 2 or not muestras:
         return []
     acc = [0.0]
     for origen, destino in zip(coordenadas, coordenadas[1:]):
         acc.append(acc[-1] + metros(origen, destino))
     niveles = []
+    zonas = []
+    tipos = []
     cursor = 0
     for s in acc:
         while cursor + 1 < len(muestras) and abs(muestras[cursor + 1]["s"] - s) <= abs(muestras[cursor]["s"] - s):
             cursor += 1
         niveles.append(muestras[cursor].get("color") or "bajo")
+        zonas.append(muestras[cursor].get("zona"))
+        tipos.append(muestras[cursor].get("tipo"))
+
+    def grupo(nivel: str, coords: list, zonas_g: list, tipos_g: list) -> dict:
+        return {
+            "nivel": nivel,
+            "zona": _mas_repetido(zonas_g, "urbana"),
+            "tipo": _mas_repetido(tipos_g, None),
+            "coordinates": coords,
+        }
+
     grupos: list[dict] = []
     actual = niveles[0]
     coords = [coordenadas[0]]
-    for coordenada, nivel in zip(coordenadas[1:], niveles[1:]):
+    zonas_grupo = [zonas[0]]
+    tipos_grupo = [tipos[0]]
+    for coordenada, nivel, zona, tipo in zip(coordenadas[1:], niveles[1:], zonas[1:], tipos[1:]):
         coords.append(coordenada)
         if nivel != actual:
             if len(coords) >= 2:
-                grupos.append({"nivel": actual, "coordinates": coords})
+                grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo))
             actual = nivel
             coords = [coordenada]
+            zonas_grupo = []
+            tipos_grupo = []
+        zonas_grupo.append(zona)
+        tipos_grupo.append(tipo)
     if len(coords) >= 2:
-        grupos.append({"nivel": actual, "coordinates": coords})
+        grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo))
     elif grupos:
         grupos[-1]["coordinates"].append(coords[-1])
     return grupos
@@ -449,8 +500,19 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
     ids = list(range(len(muestras)))
     lngs = [muestra["lng"] for muestra in muestras]
     lats = [muestra["lat"] for muestra in muestras]
+    # Zona urbana/rural de Carabineros (sql/025). Sin la tabla, todo queda
+    # urbano salvo las autopistas: el aviso sale más cerca, no se pierde.
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL AS existe", (TABLA_PERFIL_TRAMO,))
+    fila_perfil = cur.fetchone()
+    hay_perfil = bool(fila_perfil["existe"] if isinstance(fila_perfil, dict) else fila_perfil[0])
+    zona_sql = (
+        "pf.zona_predominante, pf.tipo_predominante"
+        if hay_perfil
+        else "NULL::text AS zona_predominante, NULL::text AS tipo_predominante"
+    )
+    join_perfil = f"LEFT JOIN {TABLA_PERFIL_TRAMO} pf ON pf.tramo_id = v.id" if hay_perfil else ""
     cur.execute(
-        """
+        f"""
         WITH puntos AS (
           SELECT i, ST_SetSRID(ST_MakePoint(lng, lat), 4326) AS geom
           FROM unnest(%s::int[], %s::float8[], %s::float8[]) AS p(i, lng, lat)
@@ -458,12 +520,14 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
         SELECT
           p.i,
           v.id AS tramo_id,
+          v.clase_via_preliminar,
+          {zona_sql},
           ST_Distance(v.geom::geography, p.geom::geography) AS distancia_m,
           d.indice_0_1,
           d.nivel_4
         FROM puntos p
         JOIN LATERAL (
-          SELECT c.id, c.geom
+          SELECT c.id, c.geom, c.clase_via_preliminar
           FROM red_vial_osm_rm_clasificada c
           ORDER BY c.geom <-> p.geom
           LIMIT 1
@@ -472,6 +536,7 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
           ON d.tramo_id = v.id
          AND d.tipo_dia = %s
          AND d.franja_horaria = %s
+        {join_perfil}
         ORDER BY p.i
         """,
         (ids, lngs, lats, tipo_dia, franja),
@@ -481,6 +546,12 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
         fila = por_indice.get(i) or {}
         distancia = float(fila["distancia_m"]) if fila.get("distancia_m") is not None else 1e9
         muestra["distancia_m"] = distancia
+        muestra["tipo"] = fila.get("tipo_predominante") if distancia <= UMBRAL_METROS else None
+        muestra["zona"] = (
+            zona_de_muestra(fila.get("clase_via_preliminar"), fila.get("zona_predominante"))
+            if distancia <= UMBRAL_METROS
+            else None
+        )
         if distancia <= UMBRAL_METROS and fila.get("indice_0_1") is not None:
             muestra["indice"] = float(fila["indice_0_1"])
             muestra["nivel"] = fila.get("nivel_4") or "bajo"

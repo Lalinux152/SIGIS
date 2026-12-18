@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sigis/navegacion.dart';
@@ -112,7 +114,7 @@ void main() {
     expect(metros, lessThan(150));
   });
 
-  test('detecta desvío y prioriza zona de alto riesgo sobre media', () {
+  test('detecta cuando el usuario se sale de la ruta', () {
     final tramos = [
       const TramoColor(
         nivel: 'bajo',
@@ -121,41 +123,178 @@ void main() {
           [-70.6490, -33.4500],
         ],
       ),
-      const TramoColor(
-        nivel: 'medio',
-        coordenadas: [
-          [-70.6488, -33.4502],
-          [-70.6480, -33.4502],
-        ],
-      ),
-      const TramoColor(
-        nivel: 'alto',
-        coordenadas: [
-          [-70.6495, -33.4501],
-          [-70.6485, -33.4501],
-        ],
-      ),
     ];
-
     final sobreRuta = distanciaARutaMetros(-70.6495, -33.4500, tramos);
     expect(sobreRuta, lessThan(40));
     expect(fueraDeRuta(distanciaMetros: sobreRuta), isFalse);
     expect(fueraDeRuta(distanciaMetros: 90), isTrue);
+  });
 
-    final zona = zonaRiesgoCercana(-70.6495, -33.45005, tramos);
-    expect(zona, isNotNull);
-    expect(zona!.nivel, 'alto');
-
-    final lejos = zonaRiesgoCercana(-70.60, -33.40, tramos);
-    expect(lejos, isNull);
-
-    final soloMedio = [
-      tramos[0],
-      tramos[1],
+  group('alerta de zona según el tipo de vía', () {
+    // Ruta recta hacia el este sobre la latitud -33.45. x(m) da la longitud a
+    // m metros del inicio.
+    const lat = -33.45;
+    double x(double metros) =>
+        -70.70 + metros / (111320 * math.cos(lat * math.pi / 180));
+    TramoColor tramo(String nivel, double desde, double hasta,
+            [String zona = 'urbana', String? tipo]) =>
+        TramoColor(
+          nivel: nivel,
+          zona: zona,
+          tipo: tipo,
+          coordenadas: [
+            [x(desde), lat],
+            [x(hasta), lat],
+          ],
+        );
+    final ruta = [
+      tramo('bajo', 0, 600),
+      tramo('alto', 600, 700, 'urbana', 'ATROPELLO'),
+      tramo('bajo', 700, 760),
+      tramo('medio', 760, 900, 'urbana', 'COLISION'),
+      tramo('bajo', 900, 2500),
+      tramo('medio', 2500, 2700, 'rural'),
+      tramo('bajo', 2700, 3000),
     ];
-    final media = zonaRiesgoCercana(-70.6484, -33.4502, soloMedio);
-    expect(media, isNotNull);
-    expect(media!.nivel, 'medio');
+
+    test('en ciudad avisa a 400 m, no antes', () {
+      expect(zonaRiesgoAdelante(x(0), lat, ruta), isNull);
+      final zona = zonaRiesgoAdelante(x(250), lat, ruta);
+      expect(zona, isNotNull);
+      expect(zona!.nivel, 'alto');
+      expect(zona.indiceTramo, 1);
+      expect(zona.distanciaMetros, closeTo(350, 5));
+    });
+
+    test('tramos de riesgo seguidos son una sola zona con el nivel mayor', () {
+      final dentro = zonaRiesgoAdelante(x(650), lat, ruta)!;
+      expect(dentro.distanciaMetros, 0);
+      expect(dentro.indiceTramo, 1);
+      final enLaParteMedia = zonaRiesgoAdelante(x(800), lat, ruta)!;
+      expect(enLaParteMedia.indiceTramo, 1);
+      expect(enLaParteMedia.nivel, 'alto');
+      // El tipo es el del tramo de mayor nivel, no el del último.
+      expect(enLaParteMedia.tipo, 'ATROPELLO');
+    });
+
+    test('en zona rural avisa a 1,5 km y no repite lo que quedó atrás', () {
+      final zona = zonaRiesgoAdelante(x(1100), lat, ruta);
+      expect(zona, isNotNull);
+      expect(zona!.indiceTramo, 5);
+      expect(zona.nivel, 'medio');
+      expect(zona.distanciaMetros, closeTo(1400, 5));
+    });
+
+    test('la misma zona en ciudad todavía no se avisa a 1,4 km', () {
+      final urbana = [
+        for (final t in ruta)
+          TramoColor(nivel: t.nivel, coordenadas: t.coordenadas),
+      ];
+      expect(zonaRiesgoAdelante(x(1100), lat, urbana), isNull);
+    });
+
+    test('fuera de la ruta no avisa', () {
+      expect(zonaRiesgoAdelante(x(650), lat + 0.01, ruta), isNull);
+    });
+
+    test('radios del anteproyecto', () {
+      expect(radioAvisoMetros('urbana'), inInclusiveRange(300, 500));
+      expect(radioAvisoMetros('rural'), inInclusiveRange(1000, 2000));
+      expect(radioAvisoMetros('autopista'), inInclusiveRange(1000, 2000));
+    });
+
+    test('el banner dice cuánto falta', () {
+      expect(distanciaZonaRiesgo(10), 'Estás pasando por el tramo');
+      expect(distanciaZonaRiesgo(372), 'A 350 m');
+      expect(distanciaZonaRiesgo(1420), 'A 1,4 km');
+    });
+  });
+
+  test('el panel del tramo dice el tipo de siniestro más frecuente', () {
+    expect(
+      lineaTipoPredominante({
+        'tipo_predominante': 'ATROPELLO',
+        'tipo_predominante_n': 8,
+        'siniestros_total_tramo': 12,
+      }),
+      'Más frecuente: Atropello (8 de 12 siniestros)',
+    );
+    expect(
+      lineaTipoPredominante({'tipo_predominante': null}),
+      'Sin siniestros registrados en este tramo (2022-2025)',
+    );
+    expect(textoTipoSiniestro('OTRO TIPO'), 'Otro tipo');
+    expect(textoTipoSiniestro('CAIDA'), 'Caída');
+    // Cada filtro de la app es un tipo que la API acepta.
+    expect(
+      tiposSiniestro.keys,
+      containsAll(['colision', 'choque', 'atropello', 'volcadura', 'caida', 'otro']),
+    );
+  });
+
+  test('lee la zona de cada tramo de la ruta', () {
+    final opciones = opcionesDesdeJson({
+      'ok': true,
+      'opciones': [
+        {
+          'rol': 'segura',
+          'etiqueta': 'Recomendada',
+          'subtitulo': '',
+          'detalle': '',
+          'duracion_segundos': 600,
+          'distancia_metros': 3000,
+          'riesgo': 0.2,
+          'zonas_altas': 0,
+          'zonas_medias': 1,
+          'pasos': [],
+          'tramos': [
+            {
+              'nivel': 'medio',
+              'zona': 'autopista',
+              'tipo': 'VOLCADURA',
+              'coordinates': [
+                [-70.65, -33.45],
+                [-70.64, -33.45],
+              ],
+            },
+            {
+              'nivel': 'bajo',
+              'coordinates': [
+                [-70.64, -33.45],
+                [-70.63, -33.45],
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(opciones.single.tramos.first.zona, 'autopista');
+    expect(opciones.single.tramos.first.tipo, 'VOLCADURA');
+    expect(opciones.single.tramos.last.tipo, isNull);
+    expect(opciones.single.tramos.last.zona, 'urbana');
+  });
+
+  test('en la web la voz va a la misma velocidad que en Android', () {
+    // Android multiplica por 2 dentro del plugin; la web no.
+    expect(velocidadParaPlataforma(web: true), closeTo(0.88, 0.001));
+    expect(velocidadParaPlataforma(web: false), velocidadLectura);
+  });
+
+  test('en la web prefiere una voz instalada en el equipo', () {
+    final voces = [
+      {'name': 'Google español de Estados Unidos', 'locale': 'es-US'},
+      {'name': 'Microsoft Helena - Spanish (Spain)', 'locale': 'es-ES'},
+      {'name': 'Microsoft Sabina - Spanish (Mexico)', 'locale': 'es-MX'},
+      {'name': 'Microsoft David - English (United States)', 'locale': 'en-US'},
+    ];
+    // es-MX va antes que es-ES en idiomasPreferidos.
+    expect(elegirVozWeb(voces)!['name'], startsWith('Microsoft Sabina'));
+    // Sin voces instaladas en español, usa la de Google.
+    expect(
+      elegirVozWeb([voces[0], voces[3]])!['name'],
+      'Google español de Estados Unidos',
+    );
+    expect(elegirVozWeb([voces[3]]), isNull);
   });
 
   test('la frase de voz nombra la calle una sola vez', () {
@@ -229,6 +368,46 @@ void main() {
     expect(find.text(avisoRiesgoRuta), findsOneWidget);
   });
 
+  testWidgets('el aviso de riesgo cambia con la ruta elegida', (tester) async {
+    final opciones = opcionesDesdeJson({
+      'ok': true,
+      'opciones': [
+        _opcion('segura', 'Recomendada', 'Menor exposición', 1080, 'bajo'),
+        _opcion('mixta', 'Mixta', 'Equilibrio', 900, 'medio'),
+        _opcion('rapida', 'Más directa', 'Mayor exposición', 780, 'alto'),
+      ],
+    });
+    Future<void> mostrar(int seleccion) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HojaRuta(
+            opciones: opciones,
+            seleccion: seleccion,
+            navegando: false,
+            cargando: false,
+            onElegir: (_) {},
+            onIniciar: () {},
+            onSalir: () {},
+          ),
+        ),
+      ),
+    );
+
+    await mostrar(1);
+    expect(find.text(avisoRiesgoRutaMixta), findsOneWidget);
+    expect(find.text(avisoRiesgoRuta), findsNothing);
+
+    await mostrar(2);
+    expect(find.text(avisoRiesgoRutaDirecta), findsOneWidget);
+    expect(find.text(avisoRiesgoRuta), findsNothing);
+  });
+
+  test('la ruta única óptima tiene su propio aviso', () {
+    expect(avisoRiesgoDeRuta('optima'), avisoRiesgoRutaOptima);
+    expect(avisoRiesgoDeRuta('red'), avisoSinRiesgoBus);
+    expect(avisoRiesgoDeRuta('segura'), avisoRiesgoRuta);
+  });
+
   testWidgets('el banner avisa la zona de alto riesgo al recalcular', (
     tester,
   ) async {
@@ -248,6 +427,7 @@ void main() {
               nivel: 'alto',
               indiceTramo: 2,
               distanciaMetros: 12,
+              tipo: 'ATROPELLO',
             ),
             recalculando: true,
           ),
@@ -258,6 +438,8 @@ void main() {
     expect(find.text('80 m'), findsOneWidget);
     expect(find.text('Calculando una ruta nueva…'), findsOneWidget);
     expect(find.text('Tramo de alto riesgo histórico'), findsOneWidget);
+    expect(find.text('Estás pasando por el tramo'), findsOneWidget);
+    expect(find.text('Más frecuente: atropello'), findsOneWidget);
     expect(find.text(explicacionAlertaRiesgo), findsOneWidget);
     expect(find.text('Calle 1'), findsNothing);
   });

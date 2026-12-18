@@ -24,6 +24,48 @@ const franjasHorarias = {
 
 String textoFranja(String codigo) => franjasHorarias[codigo] ?? codigo;
 
+/// Tipos de siniestro (tipo_conaset) para filtrar la capa del índice. La
+/// clave es el valor de ?tipo= en /indice.
+const tiposSiniestro = {
+  'colision': 'Colisión',
+  'choque': 'Choque',
+  'atropello': 'Atropello',
+  'volcadura': 'Volcadura',
+  'caida': 'Caída',
+  'otro': 'Otro tipo',
+};
+
+/// Nombre legible del tipo predominante tal como viene de la base
+/// («COLISION», «OTRO TIPO»).
+String textoTipoSiniestro(String? valor) {
+  final limpio = (valor ?? '').trim().toUpperCase();
+  return switch (limpio) {
+    'COLISION' => 'Colisión',
+    'CHOQUE' => 'Choque',
+    'ATROPELLO' => 'Atropello',
+    'VOLCADURA' => 'Volcadura',
+    'CAIDA' => 'Caída',
+    'INCENDIO' => 'Incendio',
+    'OTRO TIPO' => 'Otro tipo',
+    '' => 'Sin datos',
+    _ => limpio[0] + limpio.substring(1).toLowerCase(),
+  };
+}
+
+/// Línea del panel del tramo: «Más frecuente: Atropello (8 de 12 siniestros)».
+String lineaTipoPredominante(Map<String, Object?> propiedades) {
+  final tipo = propiedades['tipo_predominante']?.toString();
+  if (tipo == null || tipo.isEmpty || tipo == 'null') {
+    return 'Sin siniestros registrados en este tramo (2022-2025)';
+  }
+  final n = int.tryParse('${propiedades['tipo_predominante_n']}');
+  final total = int.tryParse('${propiedades['siniestros_total_tramo']}');
+  final cuenta = n != null && total != null
+      ? ' ($n de $total ${total == 1 ? 'siniestro' : 'siniestros'})'
+      : '';
+  return 'Más frecuente: ${textoTipoSiniestro(tipo)}$cuenta';
+}
+
 class PasoNav {
   const PasoNav({
     required this.instruccion,
@@ -43,10 +85,21 @@ class PasoNav {
 }
 
 class TramoColor {
-  const TramoColor({required this.nivel, required this.coordenadas});
+  const TramoColor({
+    required this.nivel,
+    required this.coordenadas,
+    this.zona = 'urbana',
+    this.tipo,
+  });
 
   final String nivel;
   final List<List<double>> coordenadas;
+
+  /// urbana, rural o autopista: decide a qué distancia se avisa.
+  final String zona;
+
+  /// Tipo de siniestro más frecuente (como viene de la base), o null.
+  final String? tipo;
 }
 
 class OpcionRuta {
@@ -111,6 +164,8 @@ List<OpcionRuta> opcionesDesdeJson(Object? cuerpo) {
           TramoColor(
             nivel: tramo['nivel']?.toString() ?? 'bajo',
             coordenadas: coords,
+            zona: tramo['zona']?.toString() ?? 'urbana',
+            tipo: tramo['tipo']?.toString(),
           ),
         );
       }
@@ -273,11 +328,15 @@ class AlertaZonaRiesgo {
     required this.nivel,
     required this.indiceTramo,
     required this.distanciaMetros,
+    this.tipo,
   });
 
   final String nivel;
   final int indiceTramo;
   final double distanciaMetros;
+
+  /// Tipo de siniestro más frecuente en la zona, para una línea del banner.
+  final String? tipo;
 }
 
 // Textos de la alerta de zona. Banner, notificación y voz dicen lo mismo, con
@@ -293,7 +352,19 @@ String mensajeAlertaRiesgo(String nivel) => nivel == 'alto'
 
 /// Explica qué significa el aviso, para que no se lea como un peligro de ahora.
 const explicacionAlertaRiesgo =
-    'Aquí han ocurrido más siniestros que en otras calles. No es un peligro de este momento.';
+    'En ese tramo han ocurrido más siniestros que en otras calles. No es un peligro de este momento.';
+
+/// Cuánto falta para la zona, para el banner. Ahora el aviso llega hasta
+/// 1,5 km antes (zona rural y autopista), así que hay que decirlo.
+String distanciaZonaRiesgo(double metros) {
+  if (metros < 30) {
+    return 'Estás pasando por el tramo';
+  }
+  final redondeado = metros < 1000
+      ? (metros / 50).round() * 50.0
+      : (metros / 100).round() * 100.0;
+  return 'A ${textoDistancia(redondeado)}';
+}
 
 /// Texto de la alerta de velocidad («Superaste» sonaba a reto en el piloto).
 const tituloAlertaVelocidad = 'Vas sobre el límite';
@@ -301,38 +372,184 @@ const tituloAlertaVelocidad = 'Vas sobre el límite';
 String mensajeAlertaVelocidad(int kmh, String calle, int limiteKmh) =>
     'Vas a $kmh km/h y el límite en $calle es $limiteKmh km/h.';
 
-/// Zona de riesgo (medio/alto) más cercana al usuario.
-/// El radio de alto es mayor para destacarlo antes que el medio.
-AlertaZonaRiesgo? zonaRiesgoCercana(
+/// Radio de aviso según el contexto (anteproyecto 4.2: 300–500 m en zona
+/// urbana, 1–2 km en zona rural y autopista). Se usa el centro de cada rango.
+const radioAvisoUrbanoMetros = 400.0;
+const radioAvisoRuralMetros = 1500.0;
+
+double radioAvisoMetros(String zona) =>
+    zona == 'rural' || zona == 'autopista'
+        ? radioAvisoRuralMetros
+        : radioAvisoUrbanoMetros;
+
+/// Dos tramos de riesgo separados por menos que esto se avisan como una sola
+/// zona, para no encadenar avisos cada pocos segundos.
+const huecoMaximoZonaMetros = 100.0;
+
+/// Más lejos que esto de la ruta no se calcula el avance: es un desvío.
+const distanciaMaximaAvanceMetros = 75.0;
+
+class _Proyeccion {
+  const _Proyeccion(this.distancia, this.t);
+
+  final double distancia;
+  final double t;
+}
+
+_Proyeccion _proyectar(
   double lng,
   double lat,
-  List<TramoColor> tramos, {
-  double radioAltoMetros = 120,
-  double radioMedioMetros = 70,
-}) {
-  AlertaZonaRiesgo? mejor;
+  List<double> a,
+  List<double> b,
+) {
+  final midLat = ((a[1] + b[1]) / 2) * math.pi / 180;
+  const mPorGradoLat = 111320.0;
+  final mPorGradoLng = 111320.0 * math.cos(midLat);
+  final ax = a[0] * mPorGradoLng;
+  final ay = a[1] * mPorGradoLat;
+  final dx = b[0] * mPorGradoLng - ax;
+  final dy = b[1] * mPorGradoLat - ay;
+  final px = lng * mPorGradoLng;
+  final py = lat * mPorGradoLat;
+  var t = 0.0;
+  if (dx != 0 || dy != 0) {
+    t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(
+      0.0,
+      1.0,
+    );
+  }
+  final qx = ax + t * dx;
+  final qy = ay + t * dy;
+  final distancia = math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+  return _Proyeccion(distancia, t);
+}
+
+/// Metros recorridos sobre la ruta hasta el punto de la ruta más cercano al
+/// usuario. Null si está a más de [distanciaMaximaAvanceMetros] de la ruta.
+///
+/// Los tramos vienen del servidor en orden de recorrido y cada uno empieza
+/// donde termina el anterior.
+double? avanceSobreRutaMetros(
+  double lng,
+  double lat,
+  List<TramoColor> tramos,
+) {
+  var acumulado = 0.0;
+  var mejorDistancia = double.infinity;
+  double? mejorAvance;
+  for (final tramo in tramos) {
+    final coords = tramo.coordenadas;
+    for (var i = 0; i < coords.length - 1; i++) {
+      final a = coords[i];
+      final b = coords[i + 1];
+      final largo = distanciaMetros(a[0], a[1], b[0], b[1]);
+      final p = _proyectar(lng, lat, a, b);
+      if (p.distancia < mejorDistancia) {
+        mejorDistancia = p.distancia;
+        mejorAvance = acumulado + p.t * largo;
+      }
+      acumulado += largo;
+    }
+  }
+  if (mejorDistancia > distanciaMaximaAvanceMetros) {
+    return null;
+  }
+  return mejorAvance;
+}
+
+class _ZonaRuta {
+  _ZonaRuta(
+    this.indiceTramo,
+    this.inicio,
+    this.fin,
+    this.nivel,
+    this.zona,
+    this.tipo,
+  );
+
+  final int indiceTramo;
+  final double inicio;
+  double fin;
+  String nivel;
+  final String zona;
+  String? tipo;
+}
+
+/// Junta los tramos medio/alto en zonas, en orden de recorrido. Una zona
+/// toma el nivel más alto de sus tramos y la zona (urbana, rural, autopista)
+/// del tramo por donde se entra.
+List<_ZonaRuta> _zonasDeRiesgo(List<TramoColor> tramos) {
+  final zonas = <_ZonaRuta>[];
+  var acumulado = 0.0;
   for (var i = 0; i < tramos.length; i++) {
     final tramo = tramos[i];
+    var largo = 0.0;
+    final coords = tramo.coordenadas;
+    for (var j = 0; j < coords.length - 1; j++) {
+      largo += distanciaMetros(
+        coords[j][0],
+        coords[j][1],
+        coords[j + 1][0],
+        coords[j + 1][1],
+      );
+    }
+    final inicio = acumulado;
+    acumulado += largo;
     if (tramo.nivel != 'alto' && tramo.nivel != 'medio') {
       continue;
     }
-    final d = distanciaAPolilineaMetros(lng, lat, tramo.coordenadas);
-    final radio = tramo.nivel == 'alto' ? radioAltoMetros : radioMedioMetros;
-    if (d > radio) {
+    final ultima = zonas.isEmpty ? null : zonas.last;
+    if (ultima != null && inicio - ultima.fin <= huecoMaximoZonaMetros) {
+      ultima.fin = acumulado;
+      // El tipo que se muestra es el del tramo de mayor nivel de la zona.
+      if (_prioridadRiesgo(tramo.nivel) > _prioridadRiesgo(ultima.nivel)) {
+        ultima.nivel = tramo.nivel;
+        ultima.tipo = tramo.tipo ?? ultima.tipo;
+      } else {
+        ultima.tipo ??= tramo.tipo;
+      }
       continue;
     }
-    if (mejor == null ||
-        _prioridadRiesgo(tramo.nivel) > _prioridadRiesgo(mejor.nivel) ||
-        (_prioridadRiesgo(tramo.nivel) == _prioridadRiesgo(mejor.nivel) &&
-            d < mejor.distanciaMetros)) {
-      mejor = AlertaZonaRiesgo(
-        nivel: tramo.nivel,
-        indiceTramo: i,
-        distanciaMetros: d,
-      );
-    }
+    zonas.add(
+      _ZonaRuta(i, inicio, acumulado, tramo.nivel, tramo.zona, tramo.tipo),
+    );
   }
-  return mejor;
+  return zonas;
+}
+
+/// Próxima zona de riesgo (medio/alto) por delante en la ruta, si ya está
+/// dentro de su radio de aviso. La distancia se mide por la ruta, no en línea
+/// recta, y las zonas que ya quedaron atrás no cuentan. Si el usuario está
+/// dentro de una zona, la distancia es 0.
+///
+/// [AlertaZonaRiesgo.indiceTramo] identifica la zona (su primer tramo): sirve
+/// para avisar una sola vez por zona.
+AlertaZonaRiesgo? zonaRiesgoAdelante(
+  double lng,
+  double lat,
+  List<TramoColor> tramos,
+) {
+  final avance = avanceSobreRutaMetros(lng, lat, tramos);
+  if (avance == null) {
+    return null;
+  }
+  for (final zona in _zonasDeRiesgo(tramos)) {
+    if (zona.fin < avance) {
+      continue;
+    }
+    final falta = math.max(0.0, zona.inicio - avance);
+    if (falta > radioAvisoMetros(zona.zona)) {
+      // Las zonas vienen en orden: la siguiente queda aún más lejos.
+      return null;
+    }
+    return AlertaZonaRiesgo(
+      nivel: zona.nivel,
+      indiceTramo: zona.indiceTramo,
+      distanciaMetros: falta,
+      tipo: zona.tipo,
+    );
+  }
+  return null;
 }
 
 int _prioridadRiesgo(String nivel) {
@@ -708,6 +925,25 @@ class BannerManiobra extends StatelessWidget {
                             fontSize: alto ? 16 : 15,
                           ),
                         ),
+                        Text(
+                          distanciaZonaRiesgo(alertaRiesgo!.distanciaMetros),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
+                        // Un solo dato, sin voz: no es para leer mientras se
+                        // maneja, solo para dar contexto de un vistazo.
+                        if (alertaRiesgo!.tipo != null)
+                          Text(
+                            'Más frecuente: '
+                            '${textoTipoSiniestro(alertaRiesgo!.tipo).toLowerCase()}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                            ),
+                          ),
                         const Text(
                           explicacionAlertaRiesgo,
                           style: TextStyle(color: Colors.white, fontSize: 14),
@@ -851,7 +1087,7 @@ class HojaRuta extends StatelessWidget {
           Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
           const SizedBox(height: 8),
           AvisoLimiteRiesgo(
-            texto: elegida.rol == 'red' ? avisoSinRiesgoBus : avisoRiesgoRuta,
+            texto: avisoRiesgoDeRuta(elegida.rol),
           ),
           const SizedBox(height: 10),
           SizedBox(
@@ -947,6 +1183,30 @@ const avisoRiesgoRuta =
 const avisoSinRiesgoBus =
     'El recorrido en bus no incluye riesgo: SIGIS solo calcula el riesgo '
     'histórico para auto y a pie. Que no aparezca no significa que sea más seguro.';
+
+const avisoRiesgoRutaOptima =
+    'Esta ruta es la más corta y también la que pasa por menos tramos donde '
+    'hubo siniestros entre 2022 y 2025. No es una ruta sin riesgo: ninguna '
+    'ruta elimina el riesgo.';
+
+const avisoRiesgoRutaMixta =
+    'Esta ruta equilibra el tiempo de viaje y los tramos donde hubo siniestros '
+    'entre 2022 y 2025. Ninguna ruta elimina el riesgo.';
+
+const avisoRiesgoRutaDirecta =
+    'Esta ruta es la más directa, pero pasa por más tramos donde hubo '
+    'siniestros entre 2022 y 2025 que la recomendada. Ninguna ruta elimina '
+    'el riesgo.';
+
+/// Aviso bajo el botón «Iniciar ruta» según la opción elegida. Antes salía
+/// siempre el de la recomendada, también al elegir la mixta o la directa.
+String avisoRiesgoDeRuta(String rol) => switch (rol) {
+  'red' => avisoSinRiesgoBus,
+  'optima' => avisoRiesgoRutaOptima,
+  'mixta' => avisoRiesgoRutaMixta,
+  'rapida' => avisoRiesgoRutaDirecta,
+  _ => avisoRiesgoRuta,
+};
 
 class AvisoLimiteRiesgo extends StatelessWidget {
   const AvisoLimiteRiesgo({super.key, required this.texto});
