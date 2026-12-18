@@ -475,9 +475,15 @@ class _ZonaRuta {
   String? tipo;
 }
 
-/// Junta los tramos medio/alto en zonas, en orden de recorrido. Una zona
-/// toma el nivel más alto de sus tramos y la zona (urbana, rural, autopista)
-/// del tramo por donde se entra.
+/// Niveles que generan aviso (banner, notificación y voz). Solo alto: los
+/// tramos de riesgo medio son tantos que el aviso se repetía cada poco más de
+/// un kilómetro (Maipú → Las Condes: 23 avisos en 30 km; solo alto: 12). El
+/// riesgo medio se sigue viendo en el color de la ruta.
+const nivelesConAviso = {'alto'};
+
+/// Junta los tramos con aviso en zonas, en orden de recorrido. Una zona toma
+/// el nivel más alto de sus tramos y la zona (urbana, rural, autopista) del
+/// tramo por donde se entra.
 List<_ZonaRuta> _zonasDeRiesgo(List<TramoColor> tramos) {
   final zonas = <_ZonaRuta>[];
   var acumulado = 0.0;
@@ -495,7 +501,7 @@ List<_ZonaRuta> _zonasDeRiesgo(List<TramoColor> tramos) {
     }
     final inicio = acumulado;
     acumulado += largo;
-    if (tramo.nivel != 'alto' && tramo.nivel != 'medio') {
+    if (!nivelesConAviso.contains(tramo.nivel)) {
       continue;
     }
     final ultima = zonas.isEmpty ? null : zonas.last;
@@ -517,7 +523,7 @@ List<_ZonaRuta> _zonasDeRiesgo(List<TramoColor> tramos) {
   return zonas;
 }
 
-/// Próxima zona de riesgo (medio/alto) por delante en la ruta, si ya está
+/// Próxima zona de riesgo alto por delante en la ruta, si ya está
 /// dentro de su radio de aviso. La distancia se mide por la ruta, no en línea
 /// recta, y las zonas que ya quedaron atrás no cuentan. Si el usuario está
 /// dentro de una zona, la distancia es 0.

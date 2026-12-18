@@ -151,9 +151,11 @@ void main() {
       tramo('bajo', 0, 600),
       tramo('alto', 600, 700, 'urbana', 'ATROPELLO'),
       tramo('bajo', 700, 760),
-      tramo('medio', 760, 900, 'urbana', 'COLISION'),
-      tramo('bajo', 900, 2500),
-      tramo('medio', 2500, 2700, 'rural'),
+      tramo('alto', 760, 900, 'urbana', 'COLISION'),
+      tramo('bajo', 900, 1000),
+      tramo('medio', 1000, 1200),
+      tramo('bajo', 1200, 2500),
+      tramo('alto', 2500, 2700, 'rural'),
       tramo('bajo', 2700, 3000),
     ];
 
@@ -166,22 +168,28 @@ void main() {
       expect(zona.distanciaMetros, closeTo(350, 5));
     });
 
-    test('tramos de riesgo seguidos son una sola zona con el nivel mayor', () {
+    test('tramos de riesgo seguidos son una sola zona', () {
       final dentro = zonaRiesgoAdelante(x(650), lat, ruta)!;
       expect(dentro.distanciaMetros, 0);
       expect(dentro.indiceTramo, 1);
       final enLaParteMedia = zonaRiesgoAdelante(x(800), lat, ruta)!;
       expect(enLaParteMedia.indiceTramo, 1);
       expect(enLaParteMedia.nivel, 'alto');
-      // El tipo es el del tramo de mayor nivel, no el del último.
+      // El tipo es el del primer tramo de la zona.
       expect(enLaParteMedia.tipo, 'ATROPELLO');
+    });
+
+    test('el riesgo medio no genera aviso', () {
+      // A 950 m: la zona alta ya pasó y el tramo medio (1000-1200) está a
+      // 50 m, pero no avisa. La zona rural alta (2500) está a 1550 m: tampoco.
+      expect(zonaRiesgoAdelante(x(950), lat, ruta), isNull);
     });
 
     test('en zona rural avisa a 1,5 km y no repite lo que quedó atrás', () {
       final zona = zonaRiesgoAdelante(x(1100), lat, ruta);
       expect(zona, isNotNull);
-      expect(zona!.indiceTramo, 5);
-      expect(zona.nivel, 'medio');
+      expect(zona!.indiceTramo, 7);
+      expect(zona.nivel, 'alto');
       expect(zona.distanciaMetros, closeTo(1400, 5));
     });
 
