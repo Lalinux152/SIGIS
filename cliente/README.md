@@ -21,6 +21,12 @@ Con la alerta prendida, la app mide la velocidad una vez por minuto con el GPS y
 
 Durante la navegación, la app avisa (banner, notificación y voz) antes de entrar a una zona de riesgo alto de la ruta: a 400 m en zona urbana y a 1,5 km en zona rural y autopista. La distancia se mide por la ruta, solo hacia adelante, y cada zona se avisa una vez. Tramos de riesgo alto separados por menos de 100 m cuentan como una sola zona. El riesgo medio no avisa (eran tantos tramos que el aviso se repetía cada poco más de un kilómetro); se ve en el color de la ruta. La zona de cada tramo la entrega `/rutas/opciones` (ver `servidor/README.md`, «Perfil de siniestros por tramo»).
 
+El riesgo de las rutas se calcula para el día (laboral o fin de semana) y la franja horaria de la salida, con la hora de Santiago; la hoja de ruta lo dice («Riesgo calculado para la hora de salida: …»). Por eso la misma ruta puede mostrar tres opciones en un horario y una sola en otro: si la más corta es también la de menor riesgo, sale una sola («óptima»). Las alternativas que entrega Mapbox también cambian con el tráfico.
+
+El riesgo histórico de un tramo combina sus siniestros 2022-2025 y cómo es la vía (velocidad, curvas, cruces, iluminación). Hay tramos de riesgo alto sin siniestros registrados; el banner y los avisos de ruta lo dicen así, no como «más siniestros».
+
+Panel de zona: va en la hoja de ruta de abajo y se oculta al cerrarla (queda tiempo y km). Al tocar una cuadra resume sus siniestros 2020-2025 (los mismos que cuenta su título): frecuencia, tipo, causa y horario. Al navegar, se actualiza solo al pasar por un tramo de riesgo medio o alto, con sus siniestros 2022-2025 y el tipo más frecuente.
+
 En el modo índice, el filtro de tipo deja en el mapa solo los tramos donde predomina un tipo de siniestro (colisión, choque, atropello…). Al tocar un tramo se ve su tipo más frecuente.
 
 ## iOS (preparado, sin probar)

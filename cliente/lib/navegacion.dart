@@ -378,8 +378,12 @@ String mensajeAlertaRiesgo(String nivel) => nivel == 'alto'
     : 'Te acercas a un tramo de riesgo medio histórico. Mantén la atención.';
 
 /// Explica qué significa el aviso, para que no se lea como un peligro de ahora.
+/// El índice suma los siniestros 2022-2025 y el entorno de la vía (sql/012):
+/// hay tramos de riesgo alto sin siniestros, así que no basta con decir que
+/// «han ocurrido más siniestros».
 const explicacionAlertaRiesgo =
-    'En ese tramo han ocurrido más siniestros que en otras calles. No es un peligro de este momento.';
+    'Riesgo según los siniestros de 2022 a 2025 y cómo es la vía '
+    '(velocidad, curvas, cruces, iluminación). No es un peligro de este momento.';
 
 /// Cuánto falta para la zona, para el banner. Ahora el aviso llega hasta
 /// 1,5 km antes (zona rural y autopista), así que hay que decirlo.
@@ -1451,27 +1455,32 @@ class PanelZona extends StatelessWidget {
 
 /// Va pegada al botón «Iniciar ruta», con letra legible y contraste alto: en el
 /// piloto, en letra chica y gris casi nadie la vio.
+///
+/// «Riesgo histórico» combina los siniestros 2022-2025 y cómo es la vía, no
+/// solo los siniestros: hay tramos de riesgo alto sin ninguno registrado.
 const avisoRiesgoRuta =
-    'Esta ruta pasa por menos tramos donde hubo siniestros entre 2022 y 2025. '
-    'No es una ruta sin riesgo: ninguna ruta elimina el riesgo.';
+    'Esta ruta pasa por menos tramos de riesgo histórico (según los siniestros '
+    'de 2022 a 2025 y cómo es la vía). No es una ruta sin riesgo: ninguna ruta '
+    'elimina el riesgo.';
 
 const avisoSinRiesgoBus =
     'El recorrido en bus no incluye riesgo: SIGIS solo calcula el riesgo '
     'histórico para auto y a pie. Que no aparezca no significa que sea más seguro.';
 
 const avisoRiesgoRutaOptima =
-    'Esta ruta es la más corta y también la que pasa por menos tramos donde '
-    'hubo siniestros entre 2022 y 2025. No es una ruta sin riesgo: ninguna '
-    'ruta elimina el riesgo.';
+    'Esta ruta es la más corta y también la que pasa por menos tramos de riesgo '
+    'histórico (según los siniestros de 2022 a 2025 y cómo es la vía). No es '
+    'una ruta sin riesgo: ninguna ruta elimina el riesgo.';
 
 const avisoRiesgoRutaMixta =
-    'Esta ruta equilibra el tiempo de viaje y los tramos donde hubo siniestros '
-    'entre 2022 y 2025. Ninguna ruta elimina el riesgo.';
+    'Esta ruta equilibra el tiempo de viaje y el riesgo histórico de sus tramos '
+    '(siniestros de 2022 a 2025 y cómo es la vía). Ninguna ruta elimina el '
+    'riesgo.';
 
 const avisoRiesgoRutaDirecta =
-    'Esta ruta es la más directa, pero pasa por más tramos donde hubo '
-    'siniestros entre 2022 y 2025 que la recomendada. Ninguna ruta elimina '
-    'el riesgo.';
+    'Esta ruta es la más directa, pero pasa por más tramos de riesgo histórico '
+    '(siniestros de 2022 a 2025 y cómo es la vía) que la de menor riesgo. '
+    'Ninguna ruta elimina el riesgo.';
 
 /// Aviso bajo el botón «Iniciar ruta» según la opción elegida. Antes salía
 /// siempre el de la recomendada, también al elegir la mixta o la directa.

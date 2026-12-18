@@ -109,6 +109,14 @@ Parámetros:
 - `oeste`, `sur`, `este`, `norte`: límites de la vista
 - `zoom`: nivel 0..22
 
+### Resumen para el panel de zona
+
+```bash
+curl "http://127.0.0.1:8000/siniestros/zona/resumen?lng=-70.6&lat=-33.4&cuadra_id=44694"
+```
+
+Con `cuadra_id` resume los siniestros a menos de 22 m de esa cuadra de `cuadras_rm`, la misma regla de `cantidad` en las cuadras pintadas: la frecuencia coincide con el título de la cuadra. Sin `cuadra_id` usa un círculo de `radio_m` (100-5000) alrededor de `lng`/`lat`. Devuelve `alcance` (`cuadra` o `radio`), `anio_desde`, `anio_hasta`, `frecuencia`, `tipo_predominante`, `causa_principal` y `horarios_mayor_riesgo`. Las cuadras pintadas llevan su `cuadra_id`.
+
 ## Endpoint de indice (ya implementado)
 
 ### Tramos con indice por ventana temporal
@@ -142,6 +150,8 @@ Devuelve `FeatureCollection` de tramos (LineString/MultiLineString) con:
 - **Zona predominante** (`urbana` o `rural`, según el campo `zona` de Carabineros): decide a qué distancia avisa la app de una zona de riesgo en la ruta (`/rutas/opciones`, campo `zona` de cada tramo). Las autopistas (`motorway`) se marcan `autopista`. La app avisa a 400 m en zona urbana y a 1,5 km en zona rural y autopista (anteproyecto: 300-500 m y 1-2 km).
 
 No se usa `clase_via_preliminar` para esto porque en `sql/004` la clase `rural` es toda vía principal (`trunk`, `primary`, `secondary`, `tertiary`) esté donde esté. De los siniestros en vías de clase `rural`, 53.788 están en zona URBANA según Carabineros y 1.830 en RURAL.
+
+`/rutas/opciones` también entrega `siniestros` por tramo: la suma de `siniestros_total` de los tramos de la red que recorre (0 si no tienen; null sin la tabla). Un tramo puede ser de riesgo medio o alto con 0 siniestros, porque el índice suma el entorno de la vía (`sql/012`). La ventana del índice (`tipo_dia`, `franja_horaria`) se elige con la hora de Santiago (`ZoneInfo("America/Santiago")`, de ahí `tzdata` en `requirements.txt`), no con el reloj del servidor.
 
 Se ejecuta al final de `scripts/ejecutar_fase1_rm.sh`. Para crearla sola:
 
