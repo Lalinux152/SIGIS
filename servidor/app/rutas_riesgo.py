@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 UMBRAL_METROS = 75.0
 PASO_MUESTRA_M = 80.0
@@ -30,6 +31,15 @@ COLORES = {
     "alto": "alto",
     "muy_alto": "alto",
 }
+
+
+# Las franjas del índice son horas de Chile. Con el reloj local del servidor,
+# uno instalado en la nube (casi siempre en UTC) correría las franjas 3 o 4 h.
+ZONA_HORARIA = ZoneInfo("America/Santiago")
+
+
+def ahora_en_santiago() -> datetime:
+    return datetime.now(ZONA_HORARIA)
 
 
 def ventana_temporal(ahora: datetime) -> tuple[str, str]:
@@ -160,7 +170,8 @@ def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
 
     Cada grupo lleva su zona (urbana, rural o autopista), para que la app
     decida a qué distancia avisar, y el tipo de siniestro más frecuente
-    (o None), para mostrarlo en el aviso.
+    (o None), para mostrarlo en el aviso. También lleva cuántos siniestros
+    2022-2025 tienen sus tramos (o None), para el panel de zona al pasar.
     """
     if len(coordenadas) < 2 or not muestras:
         return []
@@ -178,11 +189,12 @@ def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
         zonas.append(muestras[cursor].get("zona"))
         tipos.append(muestras[cursor].get("tipo"))
 
-    def grupo(nivel: str, coords: list, zonas_g: list, tipos_g: list) -> dict:
+    def grupo(nivel: str, coords: list, zonas_g: list, tipos_g: list, desde: float, hasta: float) -> dict:
         return {
             "nivel": nivel,
             "zona": _mas_repetido(zonas_g, "urbana"),
             "tipo": _mas_repetido(tipos_g, None),
+            "siniestros": siniestros_de_grupo(muestras, nivel, desde, hasta),
             "coordinates": coords,
         }
 
@@ -191,22 +203,46 @@ def pintar(coordenadas: list[list[float]], muestras: list[dict]) -> list[dict]:
     coords = [coordenadas[0]]
     zonas_grupo = [zonas[0]]
     tipos_grupo = [tipos[0]]
-    for coordenada, nivel, zona, tipo in zip(coordenadas[1:], niveles[1:], zonas[1:], tipos[1:]):
+    desde = acc[0]
+    for coordenada, s, nivel, zona, tipo in zip(coordenadas[1:], acc[1:], niveles[1:], zonas[1:], tipos[1:]):
         coords.append(coordenada)
         if nivel != actual:
             if len(coords) >= 2:
-                grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo))
+                grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo, desde, s))
             actual = nivel
             coords = [coordenada]
             zonas_grupo = []
             tipos_grupo = []
+            desde = s
         zonas_grupo.append(zona)
         tipos_grupo.append(tipo)
     if len(coords) >= 2:
-        grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo))
+        grupos.append(grupo(actual, coords, zonas_grupo, tipos_grupo, desde, acc[-1]))
     elif grupos:
         grupos[-1]["coordinates"].append(coords[-1])
     return grupos
+
+
+def siniestros_de_grupo(muestras: list[dict], nivel: str, desde: float, hasta: float) -> int | None:
+    """Siniestros 2022-2025 de los tramos que recorre un grupo de la ruta.
+
+    Suma una vez cada tramo distinto de las muestras del mismo nivel que caen
+    en el grupo (con medio paso de margen, porque un grupo corto puede quedar
+    entre dos muestras). None si no hay datos.
+    """
+    margen = PASO_MUESTRA_M / 2
+    por_tramo: dict[int, int] = {}
+    for muestra in muestras:
+        if muestra.get("color") != nivel:
+            continue
+        if not (desde - margen <= muestra.get("s", -1e9) <= hasta + margen):
+            continue
+        tramo_id = muestra.get("tramo_id")
+        siniestros = muestra.get("siniestros")
+        if tramo_id is None or siniestros is None:
+            continue
+        por_tramo[tramo_id] = int(siniestros)
+    return sum(por_tramo.values()) if por_tramo else None
 
 
 def _xy(origen: list[float], lng: float, lat: float) -> tuple[float, float]:
@@ -506,9 +542,9 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
     fila_perfil = cur.fetchone()
     hay_perfil = bool(fila_perfil["existe"] if isinstance(fila_perfil, dict) else fila_perfil[0])
     zona_sql = (
-        "pf.zona_predominante, pf.tipo_predominante"
+        "pf.zona_predominante, pf.tipo_predominante, COALESCE(pf.siniestros_total, 0) AS siniestros_total"
         if hay_perfil
-        else "NULL::text AS zona_predominante, NULL::text AS tipo_predominante"
+        else "NULL::text AS zona_predominante, NULL::text AS tipo_predominante, NULL::int AS siniestros_total"
     )
     join_perfil = f"LEFT JOIN {TABLA_PERFIL_TRAMO} pf ON pf.tramo_id = v.id" if hay_perfil else ""
     cur.execute(
@@ -547,6 +583,7 @@ def puntuar_ruta(cur, coordenadas: list[list[float]], tipo_dia: str, franja: str
         distancia = float(fila["distancia_m"]) if fila.get("distancia_m") is not None else 1e9
         muestra["distancia_m"] = distancia
         muestra["tipo"] = fila.get("tipo_predominante") if distancia <= UMBRAL_METROS else None
+        muestra["siniestros"] = fila.get("siniestros_total") if distancia <= UMBRAL_METROS else None
         muestra["zona"] = (
             zona_de_muestra(fila.get("clase_via_preliminar"), fila.get("zona_predominante"))
             if distancia <= UMBRAL_METROS
@@ -620,7 +657,7 @@ def calcular_opciones(
             "detalle": "Falta ACCESSTOKEN en servidor/.env para calcular las rutas.",
         }
 
-    momento = ahora or datetime.now().astimezone()
+    momento = ahora or ahora_en_santiago()
     tipo_dia, franja = ventana_temporal(momento)
     mapas = ["walking"] if perfil == "pie" else ["driving-traffic", "driving"]
     extremos = [(origen_lng, origen_lat), (destino_lng, destino_lat)]

@@ -419,6 +419,14 @@ class _ConexionPageState extends State<ConexionPage>
   double _margenBrujula = -1;
   double _abajoControles = 96;
   bool _panelZonaCerrado = false;
+
+  /// Tramo de riesgo medio o alto por el que se pasó al navegar. Mientras no se
+  /// toque una cuadra, el panel de zona muestra este tramo.
+  TramoRecorrido? _tramoPanel;
+
+  /// Para qué día y franja calculó el servidor el riesgo de las rutas.
+  String? _ventanaRuta;
+  bool _tramoPanelDentro = false;
   Timer? _busquedaTimer;
   StreamSubscription<geo.Position>? _posicion;
   List<Lugar> _sugerencias = const [];
@@ -1546,6 +1554,9 @@ class _ConexionPageState extends State<ConexionPage>
       _resumenZona = null;
       _errorResumenZona = null;
       _panelZonaCerrado = false;
+      // Lo tocado manda sobre el último tramo recorrido.
+      _tramoPanel = null;
+      _tramoPanelDentro = false;
     });
     _cargarResumenZona(propiedades);
   }
@@ -2004,6 +2015,9 @@ class _ConexionPageState extends State<ConexionPage>
       }
       setState(() {
         _opciones = opciones;
+        _ventanaRuta = textoVentanaRiesgo(
+          cuerpo is Map ? cuerpo['ventana'] : null,
+        );
         _seleccionRuta = 0;
         _pasoNav = 0;
         _origenNav = origen;
@@ -2100,6 +2114,8 @@ class _ConexionPageState extends State<ConexionPage>
       _lecturasFueraRuta = 0;
       _alertaRiesgoVista = null;
       _zonasRiesgoAvisadas.clear();
+      _tramoPanel = null;
+      _tramoPanelDentro = false;
       _pasoAnunciado = -1;
       _avisosProximidadPaso.clear();
     });
@@ -2127,6 +2143,8 @@ class _ConexionPageState extends State<ConexionPage>
       _navegando = false;
       _recalculando = false;
       _alertaRiesgoVista = null;
+      _tramoPanel = null;
+      _tramoPanelDentro = false;
       _lecturasFueraRuta = 0;
     });
     await _dibujarRutas();
@@ -2285,12 +2303,17 @@ class _ConexionPageState extends State<ConexionPage>
       }
       setState(() {
         _opciones = opciones;
+        _ventanaRuta = textoVentanaRiesgo(
+          cuerpo is Map ? cuerpo['ventana'] : null,
+        );
         _seleccionRuta = seleccion;
         _pasoNav = 0;
         _pasoAnunciado = -1;
         _avisosProximidadPaso.clear();
         _alertaRiesgoVista = null;
         _zonasRiesgoAvisadas.clear();
+        _tramoPanel = null;
+        _tramoPanelDentro = false;
         _origenNav = Lugar(
           nombre: 'Tu ubicación',
           detalle: 'Posición actual',
@@ -2337,6 +2360,25 @@ class _ConexionPageState extends State<ConexionPage>
     }
   }
 
+  /// El panel de zona se actualiza al pasar por un tramo de riesgo medio o
+  /// alto; el aviso (banner, notificación y voz) sigue siendo solo para alto.
+  void _actualizarTramoPanel(TramoRecorrido? tramo) {
+    if (tramo != null) {
+      if (_tramoPanel?.indiceTramo != tramo.indiceTramo) {
+        setState(() {
+          _tramoPanel = tramo;
+          _tramoPanelDentro = true;
+          // Un tramo nuevo es información nueva, como tocar otra cuadra.
+          _panelZonaCerrado = false;
+        });
+      } else if (!_tramoPanelDentro) {
+        setState(() => _tramoPanelDentro = true);
+      }
+    } else if (_tramoPanelDentro) {
+      setState(() => _tramoPanelDentro = false);
+    }
+  }
+
   Future<void> _vigilarZonaRiesgo(double lng, double lat) async {
     final elegida = _opcionElegida;
     if (elegida == null || elegida.tramos.isEmpty || _recalculando) {
@@ -2348,6 +2390,7 @@ class _ConexionPageState extends State<ConexionPage>
     if (!mounted) {
       return;
     }
+    _actualizarTramoPanel(tramoRiesgoActual(lng, lat, elegida.tramos));
     if (zona == null) {
       if (_alertaRiesgoVista != null) {
         setState(() => _alertaRiesgoVista = null);
@@ -2635,6 +2678,7 @@ class _ConexionPageState extends State<ConexionPage>
                 onAlternarVoz: _alternarVoz,
                 recalculando: _recalculando,
                 panelZona: mostrarZona ? _panelZonaEnHoja() : null,
+                ventana: _ventanaRuta,
               ),
             ),
           )
@@ -2714,6 +2758,13 @@ class _ConexionPageState extends State<ConexionPage>
   }
 
   Widget _panelZonaEnHoja() {
+    final tramo = _tramoPanel;
+    if (_navegando && tramo != null) {
+      return PanelZona(
+        lineas: lineasPanelTramo(tramo, dentro: _tramoPanelDentro),
+        onCerrar: () => setState(() => _panelZonaCerrado = true),
+      );
+    }
     return PanelZona(
       lineas: _resumenZona?.lineasCortas ?? const [],
       cargando: _cargandoResumenZona,

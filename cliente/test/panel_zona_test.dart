@@ -74,6 +74,21 @@ void main() {
     });
   });
 
+  test('la hoja dice para qué horario se calculó el riesgo', () {
+    expect(
+      textoVentanaRiesgo({'tipo_dia': 'laboral', 'franja_horaria': '22_05'}),
+      'Riesgo calculado para la hora de salida: día laboral, '
+      'madrugada (22:00 a 05:59).',
+    );
+    expect(
+      textoVentanaRiesgo({'tipo_dia': 'fin_semana', 'franja_horaria': '12_17'}),
+      'Riesgo calculado para la hora de salida: fin de semana, '
+      'tarde (12:00 a 17:59).',
+    );
+    expect(textoVentanaRiesgo(null), isNull);
+    expect(textoVentanaRiesgo({'tipo_dia': 'laboral'}), isNull);
+  });
+
   group('panel de zona en la hoja de ruta', () {
     final opciones = opcionesDesdeJson({
       'ok': true,
@@ -126,6 +141,9 @@ void main() {
               navegando: navegando,
               cargando: false,
               llegada: '14:32',
+              ventana:
+                  'Riesgo calculado para la hora de salida: día laboral, '
+                  'tarde (12:00 a 17:59).',
               abierto: abierto,
               onElegir: (_) {},
               onIniciar: () {},
@@ -144,6 +162,10 @@ void main() {
     ) async {
       await mostrar(tester, abierto: true);
       expect(find.text('Panel de zona'), findsOneWidget);
+      expect(
+        find.textContaining('Riesgo calculado para la hora de salida'),
+        findsOneWidget,
+      );
       expect(
         find.text('Frecuencia: 5 siniestros en esta cuadra'),
         findsOneWidget,

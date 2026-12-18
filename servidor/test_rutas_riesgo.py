@@ -2,11 +2,13 @@ import unittest
 from datetime import datetime
 
 from app.rutas_riesgo import (
+    ahora_en_santiago,
     asignar_roles,
     desvio,
     filtrar_caminos,
     muestrear,
     pintar,
+    siniestros_de_grupo,
     zona_de_muestra,
     resumir_muestras,
     ruta_con_vuelta,
@@ -16,6 +18,11 @@ from app.rutas_riesgo import (
 
 
 class RutasRiesgoTest(unittest.TestCase):
+    def test_la_hora_es_la_de_santiago_y_no_la_del_servidor(self):
+        ahora = ahora_en_santiago()
+        self.assertEqual(str(ahora.tzinfo), "America/Santiago")
+        self.assertIn(ahora.utcoffset().total_seconds() / 3600, (-3.0, -4.0))
+
     def test_ventana_laboral_de_tarde(self):
         tipo, franja = ventana_temporal(datetime(2026, 12, 9, 15, 0))
         self.assertEqual(tipo, "laboral")
@@ -166,6 +173,29 @@ class RutasRiesgoTest(unittest.TestCase):
         alto = next(grupo for grupo in grupos if grupo["nivel"] == "alto")
         self.assertEqual(alto["tipo"], "ATROPELLO")
         self.assertIsNone(grupos[0]["tipo"])
+
+    def test_cada_grupo_suma_una_vez_los_siniestros_de_sus_tramos(self):
+        coordenadas = [[-70.65, -33.45], [-70.649, -33.45], [-70.648, -33.45], [-70.647, -33.45]]
+        muestras = [
+            {"s": 0, "color": "bajo", "tramo_id": 1, "siniestros": 2},
+            {"s": 100, "color": "alto", "tramo_id": 7, "siniestros": 12},
+            {"s": 190, "color": "alto", "tramo_id": 7, "siniestros": 12},
+            {"s": 280, "color": "alto", "tramo_id": 8, "siniestros": 5},
+        ]
+        grupos = pintar(coordenadas, muestras)
+        alto = next(grupo for grupo in grupos if grupo["nivel"] == "alto")
+        self.assertEqual(alto["siniestros"], 17)
+
+    def test_sin_datos_de_tramo_no_hay_conteo(self):
+        muestras = [{"s": 50, "color": "medio", "tramo_id": None, "siniestros": None}]
+        self.assertIsNone(siniestros_de_grupo(muestras, "medio", 0, 100))
+
+    def test_el_conteo_no_mezcla_tramos_de_otro_nivel(self):
+        muestras = [
+            {"s": 50, "color": "medio", "tramo_id": 3, "siniestros": 4},
+            {"s": 90, "color": "alto", "tramo_id": 9, "siniestros": 30},
+        ]
+        self.assertEqual(siniestros_de_grupo(muestras, "medio", 0, 100), 4)
 
     def test_sin_zona_conocida_el_grupo_queda_urbano(self):
         grupos = pintar([[-70.65, -33.45], [-70.649, -33.45]], [{"s": 0, "color": "medio"}])

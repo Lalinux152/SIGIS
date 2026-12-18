@@ -136,17 +136,21 @@ void main() {
     const lat = -33.45;
     double x(double metros) =>
         -70.70 + metros / (111320 * math.cos(lat * math.pi / 180));
-    TramoColor tramo(String nivel, double desde, double hasta,
-            [String zona = 'urbana', String? tipo]) =>
-        TramoColor(
-          nivel: nivel,
-          zona: zona,
-          tipo: tipo,
-          coordenadas: [
-            [x(desde), lat],
-            [x(hasta), lat],
-          ],
-        );
+    TramoColor tramo(
+      String nivel,
+      double desde,
+      double hasta, [
+      String zona = 'urbana',
+      String? tipo,
+    ]) => TramoColor(
+      nivel: nivel,
+      zona: zona,
+      tipo: tipo,
+      coordenadas: [
+        [x(desde), lat],
+        [x(hasta), lat],
+      ],
+    );
     final ruta = [
       tramo('bajo', 0, 600),
       tramo('alto', 600, 700, 'urbana', 'ATROPELLO'),
@@ -211,6 +215,57 @@ void main() {
       expect(radioAvisoMetros('autopista'), inInclusiveRange(1000, 2000));
     });
 
+    test('el panel se actualiza al pasar por tramos medios y altos', () {
+      // En un tramo bajo no hay nada que mostrar.
+      expect(tramoRiesgoActual(x(300), lat, ruta), isNull);
+      // El medio no avisa, pero sí aparece en el panel al pasar.
+      final medio = tramoRiesgoActual(x(1100), lat, ruta)!;
+      expect(medio.nivel, 'medio');
+      expect(medio.indiceTramo, 5);
+      final alto = tramoRiesgoActual(x(650), lat, ruta)!;
+      expect(alto.nivel, 'alto');
+      expect(alto.tipo, 'ATROPELLO');
+      // Fuera de la ruta no se actualiza.
+      expect(tramoRiesgoActual(x(650), lat + 0.01, ruta), isNull);
+    });
+
+    test('las líneas del panel del tramo', () {
+      const tramo = TramoRecorrido(
+        indiceTramo: 1,
+        nivel: 'alto',
+        tipo: 'ATROPELLO',
+        siniestros: 12,
+      );
+      expect(lineasPanelTramo(tramo, dentro: true), [
+        'Estás pasando por un tramo de riesgo alto',
+        '12 siniestros en este tramo (2022–2025)',
+        'Tipo más frecuente: atropello',
+      ]);
+      expect(
+        lineasPanelTramo(tramo, dentro: false).first,
+        'Último tramo con riesgo: alto',
+      );
+      expect(
+        lineasPanelTramo(
+          const TramoRecorrido(indiceTramo: 5, nivel: 'medio'),
+          dentro: true,
+        ),
+        ['Estás pasando por un tramo de riesgo medio'],
+      );
+      // Riesgo alto sin siniestros: viene del entorno de la vía.
+      expect(
+        lineasPanelTramo(
+          const TramoRecorrido(indiceTramo: 3, nivel: 'alto', siniestros: 0),
+          dentro: true,
+        ),
+        [
+          'Estás pasando por un tramo de riesgo alto',
+          'Sin siniestros registrados en este tramo (2022–2025)',
+          textoRiesgoPorEntorno,
+        ],
+      );
+    });
+
     test('el banner dice cuánto falta', () {
       expect(distanciaZonaRiesgo(10), 'Estás pasando por el tramo');
       expect(distanciaZonaRiesgo(372), 'A 350 m');
@@ -236,7 +291,14 @@ void main() {
     // Cada filtro de la app es un tipo que la API acepta.
     expect(
       tiposSiniestro.keys,
-      containsAll(['colision', 'choque', 'atropello', 'volcadura', 'caida', 'otro']),
+      containsAll([
+        'colision',
+        'choque',
+        'atropello',
+        'volcadura',
+        'caida',
+        'otro',
+      ]),
     );
   });
 
@@ -260,6 +322,7 @@ void main() {
               'nivel': 'medio',
               'zona': 'autopista',
               'tipo': 'VOLCADURA',
+              'siniestros': 9,
               'coordinates': [
                 [-70.65, -33.45],
                 [-70.64, -33.45],
@@ -278,6 +341,8 @@ void main() {
     });
     expect(opciones.single.tramos.first.zona, 'autopista');
     expect(opciones.single.tramos.first.tipo, 'VOLCADURA');
+    expect(opciones.single.tramos.first.siniestros, 9);
+    expect(opciones.single.tramos.last.siniestros, isNull);
     expect(opciones.single.tramos.last.tipo, isNull);
     expect(opciones.single.tramos.last.zona, 'urbana');
   });
@@ -312,10 +377,7 @@ void main() {
       distanciaMetros: 200,
       duracionSegundos: 40,
     );
-    expect(
-      frasePaso(paso),
-      'Gira a la derecha por Av. Álvaro Obregón.',
-    );
+    expect(frasePaso(paso), 'Gira a la derecha por Av. Álvaro Obregón.');
     expect(
       frasePaso(
         const PasoNav(
@@ -493,7 +555,8 @@ void main() {
 void _pruebasDelPiloto() {
   test('las alertas de zona usan tuteo y no dicen «máxima precaución»', () {
     for (final nivel in ['alto', 'medio']) {
-      final texto = '${tituloAlertaRiesgo(nivel)} ${mensajeAlertaRiesgo(nivel)}';
+      final texto =
+          '${tituloAlertaRiesgo(nivel)} ${mensajeAlertaRiesgo(nivel)}';
       expect(texto, isNot(contains('Entrá')));
       expect(texto, isNot(contains('Circulá')));
       expect(texto, isNot(contains('acercás')));

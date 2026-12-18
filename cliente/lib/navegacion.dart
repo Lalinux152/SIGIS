@@ -24,6 +24,27 @@ const franjasHorarias = {
 
 String textoFranja(String codigo) => franjasHorarias[codigo] ?? codigo;
 
+/// Para qué horario se calculó el riesgo de las rutas. El servidor elige la
+/// ventana según la hora de salida; sin decirlo, que una ruta mostrara tres
+/// opciones en la tarde y una sola de noche parecía un error.
+String? textoVentanaRiesgo(Object? ventana) {
+  if (ventana is! Map) {
+    return null;
+  }
+  final franja = franjasHorarias[ventana['franja_horaria']];
+  final tipo = switch (ventana['tipo_dia']) {
+    'laboral' => 'día laboral',
+    'fin_semana' => 'fin de semana',
+    _ => null,
+  };
+  if (franja == null || tipo == null) {
+    return null;
+  }
+  final partes = franja.split(' · ');
+  return 'Riesgo calculado para la hora de salida: $tipo, '
+      '${partes.first.toLowerCase()} (${partes.last}).';
+}
+
 /// Tipos de siniestro (tipo_conaset) para filtrar la capa del índice. La
 /// clave es el valor de ?tipo= en /indice.
 const tiposSiniestro = {
@@ -90,10 +111,14 @@ class TramoColor {
     required this.coordenadas,
     this.zona = 'urbana',
     this.tipo,
+    this.siniestros,
   });
 
   final String nivel;
   final List<List<double>> coordenadas;
+
+  /// Siniestros 2022-2025 de los tramos de la red que recorre, o null.
+  final int? siniestros;
 
   /// urbana, rural o autopista: decide a qué distancia se avisa.
   final String zona;
@@ -166,6 +191,7 @@ List<OpcionRuta> opcionesDesdeJson(Object? cuerpo) {
             coordenadas: coords,
             zona: tramo['zona']?.toString() ?? 'urbana',
             tipo: tramo['tipo']?.toString(),
+            siniestros: _numero(tramo['siniestros'])?.round(),
           ),
         );
       }
@@ -547,6 +573,89 @@ AlertaZonaRiesgo? zonaRiesgoAdelante(
     );
   }
   return null;
+}
+
+/// Niveles que actualizan el panel de zona al pasar por el tramo. El medio
+/// también: no genera aviso (sería cada kilómetro), pero se puede leer abajo.
+const nivelesPanelTramo = {'medio', 'alto'};
+
+/// Tramo de la ruta por el que va pasando el usuario, para el panel de zona.
+class TramoRecorrido {
+  const TramoRecorrido({
+    required this.indiceTramo,
+    required this.nivel,
+    this.tipo,
+    this.siniestros,
+  });
+
+  final int indiceTramo;
+  final String nivel;
+  final String? tipo;
+  final int? siniestros;
+}
+
+/// Tramo de riesgo medio o alto en el que está el usuario ahora mismo, o null
+/// si va por un tramo bajo o fuera de la ruta.
+TramoRecorrido? tramoRiesgoActual(
+  double lng,
+  double lat,
+  List<TramoColor> tramos,
+) {
+  final avance = avanceSobreRutaMetros(lng, lat, tramos);
+  if (avance == null) {
+    return null;
+  }
+  var acumulado = 0.0;
+  for (var i = 0; i < tramos.length; i++) {
+    final tramo = tramos[i];
+    final coords = tramo.coordenadas;
+    for (var j = 0; j < coords.length - 1; j++) {
+      acumulado += distanciaMetros(
+        coords[j][0],
+        coords[j][1],
+        coords[j + 1][0],
+        coords[j + 1][1],
+      );
+    }
+    if (avance <= acumulado) {
+      if (!nivelesPanelTramo.contains(tramo.nivel)) {
+        return null;
+      }
+      return TramoRecorrido(
+        indiceTramo: i,
+        nivel: tramo.nivel,
+        tipo: tramo.tipo,
+        siniestros: tramo.siniestros,
+      );
+    }
+  }
+  return null;
+}
+
+/// El índice de riesgo suma los siniestros y el entorno de la vía (sql/012):
+/// un tramo puede ser de riesgo medio o alto sin siniestros registrados.
+const textoRiesgoPorEntorno =
+    'Su nivel viene de cómo es la vía: velocidad, curvas, cruces o iluminación.';
+
+/// Líneas del panel de zona para un tramo de la ruta. [dentro] es false
+/// cuando el usuario ya salió del tramo: el panel lo sigue mostrando hasta el
+/// próximo tramo o hasta que toque una cuadra.
+List<String> lineasPanelTramo(TramoRecorrido tramo, {required bool dentro}) {
+  final n = tramo.siniestros;
+  final cual = dentro ? 'este' : 'ese';
+  return [
+    dentro
+        ? 'Estás pasando por un tramo de riesgo ${tramo.nivel}'
+        : 'Último tramo con riesgo: ${tramo.nivel}',
+    if (n == 0) ...[
+      'Sin siniestros registrados en $cual tramo (2022–2025)',
+      textoRiesgoPorEntorno,
+    ] else if (n != null)
+      '${n == 1 ? '1 siniestro' : '${_conPuntos(n)} siniestros'} '
+          'en $cual tramo (2022–2025)',
+    if (tramo.tipo != null)
+      'Tipo más frecuente: ${textoTipoSiniestro(tramo.tipo).toLowerCase()}',
+  ];
 }
 
 int _prioridadRiesgo(String nivel) {
@@ -983,6 +1092,7 @@ class HojaRuta extends StatelessWidget {
     this.onAlternarVoz,
     this.recalculando = false,
     this.panelZona,
+    this.ventana,
   });
 
   final List<OpcionRuta> opciones;
@@ -1003,6 +1113,9 @@ class HojaRuta extends StatelessWidget {
   /// Panel de zona (resumen de la cuadra tocada). Va dentro de la hoja para no
   /// tapar el mapa arriba; al cerrar la hoja se oculta y queda tiempo y km.
   final Widget? panelZona;
+
+  /// Texto de [textoVentanaRiesgo], o null.
+  final String? ventana;
 
   @override
   Widget build(BuildContext context) {
@@ -1072,6 +1185,10 @@ class HojaRuta extends StatelessWidget {
             color: colorSigisOscuro,
           ),
         ),
+        if (ventana != null && elegida?.rol != 'red') ...[
+          const SizedBox(height: 2),
+          Text(ventana!, style: Theme.of(context).textTheme.bodySmall),
+        ],
         const SizedBox(height: 8),
         if (elegida?.rol != 'red') ...[
           const LeyendaRiesgo(),
