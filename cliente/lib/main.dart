@@ -557,6 +557,19 @@ class _ConexionPageState extends State<ConexionPage>
         ),
       );
     }
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      // iOS no tiene servicio en primer plano: sigue en segundo plano gracias
+      // a UIBackgroundModes=location (Info.plist) y muestra el indicador azul.
+      // No hay intervalo fijo; calcularVelocidadMinuto ya espera el minuto.
+      return geo.AppleSettings(
+        accuracy: geo.LocationAccuracy.high,
+        distanceFilter: 0,
+        activityType: geo.ActivityType.automotiveNavigation,
+        pauseLocationUpdatesAutomatically: false,
+        allowBackgroundLocationUpdates: true,
+        showBackgroundLocationIndicator: true,
+      );
+    }
     return const geo.LocationSettings(
       accuracy: geo.LocationAccuracy.high,
       distanceFilter: 0,

@@ -18,3 +18,38 @@ El servidor tiene que estar corriendo antes. Cómo levantarlo está en `../servi
 En un emulador Android la API del host es `http://10.0.2.2:8000`.
 
 Con la alerta prendida, la app mide la velocidad una vez por minuto con el GPS y, solo dentro de la Región Metropolitana, compara contra el límite de la calle. Si lo superás conduciendo, muestra un aviso en la pantalla y una notificación del sistema. El límite sale de la base (`GET /velocidad/limite`), no del SDK de Mapbox.
+
+## iOS (preparado, sin probar)
+
+La carpeta `ios/` ya está configurada, pero compilar para iPhone exige una Mac con Xcode. Nadie la ha compilado todavía. Lo que ya quedó listo:
+
+- Proyecto Xcode con bundle id `com.sigis.sigis` y mínimo iOS 15 (Mapbox v11 pide 14).
+- `ios/Podfile` con `platform :ios, '15.0'`. Mapbox llega por Swift Package Manager y `flutter_tts` por CocoaPods: Flutter mezcla los dos solo.
+- `Info.plist` con los textos de permiso de ubicación y de red local, HTTP permitido para la API de pruebas (`NSAppTransportSecurity`) y ubicación en segundo plano (`UIBackgroundModes: location`).
+- La vigilancia de velocidad usa `AppleSettings` en vez del servicio en primer plano de Android (`_ajustesVigilancia` en `lib/main.dart`). En segundo plano iOS muestra el indicador azul de ubicación.
+- La voz usa la sesión de audio `playback`, para que se oiga aunque el iPhone esté en silencio y para que baje la música mientras habla (`lib/voz_navegacion.dart`).
+- `AppDelegate.swift` registra el delegado de notificaciones, para que las alertas se vean con la app abierta.
+
+Primera prueba en una Mac:
+
+```bash
+flutter pub get
+cd ios && pod install && cd ..
+open ios/Runner.xcworkspace   # Signing & Capabilities: elegir un Team (sirve un Apple ID gratis)
+flutter run -d <iphone o simulador> \
+  --dart-define=API_BASE=http://<IP de la laptop>:8000 \
+  --dart-define=ACCESS_TOKEN="$MAPBOX_ACCESS_TOKEN"
+```
+
+En el simulador de iOS, `127.0.0.1` es la misma Mac, así que `API_BASE` se puede omitir. En un iPhone físico hay que pasar la IP de la laptop: el respaldo por cable (`adb reverse`) existe solo en Android.
+
+Pendiente de revisar en un iPhone:
+
+- [ ] Que la app compile y abra el mapa (token de Mapbox).
+- [ ] Permisos: ubicación, notificaciones y red local (aparece al primer pedido a la API).
+- [ ] Vigilancia de velocidad con la pantalla bloqueada: que siga midiendo y avise.
+- [ ] Voz: acento (`es-CL`/`es-MX` según las voces instaladas), velocidad y que suene con el interruptor de silencio activado.
+- [ ] Alertas de riesgo alto: piden `InterruptionLevel.timeSensitive`. Para que atraviesen el modo Concentración hay que agregar la capability *Time Sensitive Notifications* en Xcode. Sin ella llegan como alerta normal.
+- [ ] Ícono de la app: `ios/Runner/Assets.xcassets/AppIcon.appiconset` todavía tiene el ícono por defecto de Flutter.
+- [ ] Navegación con la pantalla apagada: hoy el seguimiento de la ruta funciona solo con la app en primer plano, igual que en Android.
+- [ ] Antes de publicar: quitar `NSAllowsArbitraryLoads` cuando la API tenga HTTPS. Apple pide justificar la ubicación en segundo plano en la revisión.

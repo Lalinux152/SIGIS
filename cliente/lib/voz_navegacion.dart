@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:sigis/navegacion.dart';
 
@@ -42,6 +43,7 @@ class VozNavegacion {
       return;
     }
     try {
+      await _prepararAudioIos();
       await _elegirIdioma();
       await _tts.setSpeechRate(velocidadLectura);
       await _tts.setVolume(1);
@@ -49,6 +51,29 @@ class VozNavegacion {
       _listo = true;
     } catch (_) {
       _listo = false;
+    }
+  }
+
+  /// En iOS la sesión de audio por defecto se calla con el interruptor de
+  /// silencio. Para indicaciones de manejo se usa «playback»: suena igual,
+  /// baja el volumen de la música mientras habla y pausa podcasts.
+  Future<void> _prepararAudioIos() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
+      return;
+    }
+    try {
+      await _tts.setSharedInstance(true);
+      await _tts.setIosAudioCategory(
+        IosTextToSpeechAudioCategory.playback,
+        const [
+          IosTextToSpeechAudioCategoryOptions.duckOthers,
+          IosTextToSpeechAudioCategoryOptions
+              .interruptSpokenAudioAndMixWithOthers,
+        ],
+        IosTextToSpeechAudioMode.voicePrompt,
+      );
+    } catch (_) {
+      // Sin esto la voz igual funciona, solo que respeta el modo silencio.
     }
   }
 
