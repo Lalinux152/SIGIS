@@ -104,7 +104,7 @@ def _detalle_postgres(exc: Exception) -> str:
     fatal = next((linea for linea in lineas if "FATAL" in linea), lineas[-1] if lineas else str(exc))
     return (
         "No se pudo conectar a la base mapa. "
-        "Ejecutá servidor/sql/001_postgis.sql con el usuario postgres y revisá servidor/.env. "
+        "Ejecuta servidor/sql/001_postgis.sql con el usuario postgres y revisa servidor/.env. "
         f"Detalle: {fatal}"
     )
 
@@ -156,7 +156,7 @@ def salud() -> dict:
                 return _paso(
                     "tabla",
                     "PostGIS está activo, pero falta la tabla puntos. "
-                    "Ejecutá servidor/sql/001_postgis.sql.",
+                    "Ejecuta servidor/sql/001_postgis.sql.",
                     **info,
                 )
 
@@ -344,7 +344,7 @@ def velocidad_limite(
                 return _paso(
                     "tabla",
                     "Faltan los límites de velocidad de la RM. "
-                    "Ejecutá servidor/scripts/cargar_limites_velocidad_rm.py.",
+                    "Ejecuta servidor/scripts/cargar_limites_velocidad_rm.py.",
                 )
             region = cur.fetchone()
             if region is None or not region["dentro"]:
@@ -404,7 +404,7 @@ def velocidad_limite(
                 return _paso(
                     "tabla",
                     "Faltan los límites de velocidad de la RM. "
-                    "Ejecutá servidor/scripts/cargar_limites_velocidad_rm.py.",
+                    "Ejecuta servidor/scripts/cargar_limites_velocidad_rm.py.",
                 )
             candidatos = [dict(fila) for fila in cur.fetchall()]
     finally:
@@ -460,7 +460,7 @@ def siniestros_resumen(anio: int | None = Query(default=None, ge=2020, le=2025))
                 conn.rollback()
                 return _paso(
                     "tabla",
-                    "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                    "Falta la tabla siniestros. Ejecuta servidor/sql/002_siniestros.sql "
                     "y servidor/scripts/cargar_siniestros.py.",
                 )
 
@@ -608,7 +608,7 @@ def siniestros_zona_resumen(
                                 conn.rollback()
                                 return _paso(
                                         "tabla",
-                                        "Falta la tabla siniestros o cuadras_rm. Ejecutá servidor/sql/002_siniestros.sql y servidor/scripts/cargar_siniestros.py.",
+                                        "Falta la tabla siniestros o cuadras_rm. Ejecuta servidor/sql/002_siniestros.sql y servidor/scripts/cargar_siniestros.py.",
                                 )
 
                         fila = cur.fetchone() or {}
@@ -724,7 +724,7 @@ def indice_tramos(
     nivel = _filtro_comuna(nivel)
     fuente = (fuente or "").strip().lower()
     if fuente not in FUENTES_INDICE:
-        return _paso("filtro", "fuente invalida. Usá: hibrido o historico.")
+        return _paso("filtro", "fuente invalida. Usa: hibrido o historico.")
     tipo = (tipo or "").strip().lower() or None
     tipo_valor = None
     if tipo is not None:
@@ -732,7 +732,7 @@ def indice_tramos(
         if tipo_valor is None:
             return _paso(
                 "filtro",
-                "tipo invalido. Usá: " + ", ".join(TIPOS_SINIESTRO) + ".",
+                "tipo invalido. Usa: " + ", ".join(TIPOS_SINIESTRO) + ".",
             )
 
     alias_franja = {
@@ -751,14 +751,14 @@ def indice_tramos(
     if nivel is not None and nivel.lower() not in niveles_validos:
         return _paso(
             "filtro",
-            "Nivel invalido. Usá: bajo, medio, moderado, alto o muy_alto.",
+            "Nivel invalido. Usa: bajo, medio, moderado, alto o muy_alto.",
         )
     if tipo_dia not in {"laboral", "fin_semana"}:
-        return _paso("filtro", "tipo_dia invalido. Usá: laboral o fin_semana.")
+        return _paso("filtro", "tipo_dia invalido. Usa: laboral o fin_semana.")
     if franja_codigo is None:
         return _paso(
             "filtro",
-            "franja_horaria invalida. Usá: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
+            "franja_horaria invalida. Usa: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
         )
 
     oeste = _acotar(oeste, -180, 180)
@@ -796,7 +796,7 @@ def indice_tramos(
             elif tipo_valor is not None:
                 return _paso(
                     "tabla",
-                    "Falta la tabla perfil_siniestro_tramo_rm. Ejecutá servidor/sql/025_perfil_siniestro_tramo_rm.sql.",
+                    "Falta la tabla perfil_siniestro_tramo_rm. Ejecuta servidor/sql/025_perfil_siniestro_tramo_rm.sql.",
                 )
             else:
                 join_tipo = ""
@@ -823,7 +823,7 @@ def indice_tramos(
                 conn.rollback()
                 return _paso(
                     "tabla",
-                    "Falta la tabla indice_tramo_ventana_rm. Ejecutá servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
+                    "Falta la tabla indice_tramo_ventana_rm. Ejecuta servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
                 )
 
             total = cur.fetchone()["total"]
@@ -916,7 +916,7 @@ def indice_resumen(
     franja_horaria = (franja_horaria or "").strip().lower()
     fuente = (fuente or "").strip().lower()
     if fuente not in FUENTES_INDICE:
-        return _paso("filtro", "fuente invalida. Usá: hibrido o historico.")
+        return _paso("filtro", "fuente invalida. Usa: hibrido o historico.")
 
     alias_franja = {
         "manana": "06_11",
@@ -931,11 +931,11 @@ def indice_resumen(
     franja_codigo = alias_franja.get(franja_horaria)
 
     if tipo_dia not in {"laboral", "fin_semana"}:
-        return _paso("filtro", "tipo_dia invalido. Usá: laboral o fin_semana.")
+        return _paso("filtro", "tipo_dia invalido. Usa: laboral o fin_semana.")
     if franja_codigo is None:
         return _paso(
             "filtro",
-            "franja_horaria invalida. Usá: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
+            "franja_horaria invalida. Usa: 06_11, 12_17, 18_21, 22_05 o alias manana/tarde/noche/madrugada.",
         )
 
     try:
@@ -964,7 +964,7 @@ def indice_resumen(
                 conn.rollback()
                 return _paso(
                     "tabla",
-                    "Falta la tabla indice_tramo_ventana_rm. Ejecutá servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
+                    "Falta la tabla indice_tramo_ventana_rm. Ejecuta servidor/sql/013_indice_final_con_e_y_niveles_rm.sql.",
                 )
 
             base = cur.fetchone()

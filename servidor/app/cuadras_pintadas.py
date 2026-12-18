@@ -111,7 +111,7 @@ class MapaCuadras:
             return _cuerpo(
                 paso="zoom",
                 detalle="Hay demasiadas cuadras en esta vista.",
-                aviso="Acercá el mapa para pintar las cuadras.",
+                aviso="Acerca el mapa para pintar las cuadras.",
                 total=self.total_siniestros,
                 en_vista=en_vista,
                 features=[],
@@ -230,7 +230,7 @@ def precargar_cuadras(conninfo: str) -> None:
         texto = str(exc)
         if "siniestros" in texto:
             mensaje = (
-                "Falta la tabla siniestros. Ejecutá servidor/sql/002_siniestros.sql "
+                "Falta la tabla siniestros. Ejecuta servidor/sql/002_siniestros.sql "
                 "y servidor/scripts/cargar_siniestros.py."
             )
         else:

@@ -1181,9 +1181,9 @@ class HojaRuta extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Elige cómo llegar',
-          style: TextStyle(
+        Text(
+          elegida?.rol == 'red' ? 'Recorrido en bus' : 'Elige cómo llegar',
+          style: const TextStyle(
             fontSize: 18,
             fontWeight: FontWeight.w800,
             color: colorSigisOscuro,
@@ -1224,7 +1224,14 @@ class HojaRuta extends StatelessWidget {
           ),
         if (!cargando && error == null && elegida != null) ...[
           const SizedBox(height: 8),
-          Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
+          if (elegida.rol == 'red')
+            _ItinerarioRed(pasos: elegida.pasos)
+          else
+            Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
+          if (elegida.rol == 'red') ...[
+            const SizedBox(height: 6),
+            Text(elegida.detalle, style: Theme.of(context).textTheme.bodySmall),
+          ],
           const SizedBox(height: 8),
           AvisoLimiteRiesgo(texto: avisoRiesgoDeRuta(elegida.rol)),
           const SizedBox(height: 10),
@@ -1279,6 +1286,10 @@ class HojaRuta extends StatelessWidget {
               : elegida.subtitulo,
           style: TextStyle(color: recalculando ? colorMedio : colorSigis),
         ),
+        if (elegida.rol == 'red' && elegida.pasos.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          _ItinerarioRed(pasos: elegida.pasos),
+        ],
         if (elegida.zonasAltas > 0) ...[
           const SizedBox(height: 8),
           Text(
@@ -1867,6 +1878,21 @@ class _Perfil extends StatelessWidget {
 
 IconData _icono(String instruccion) {
   final texto = instruccion.toLowerCase();
+  if (texto.contains('transbordo')) {
+    return Icons.transfer_within_a_station;
+  }
+  if (texto.contains('metro')) {
+    return Icons.subway;
+  }
+  if (texto.contains('tren')) {
+    return Icons.train;
+  }
+  if (texto.contains('bus') || texto.contains('micro')) {
+    return Icons.directions_bus;
+  }
+  if (texto.contains('camin')) {
+    return Icons.directions_walk;
+  }
   if (texto.contains('derecha')) {
     return Icons.turn_right;
   }
@@ -1877,6 +1903,40 @@ IconData _icono(String instruccion) {
     return Icons.straight;
   }
   return Icons.navigation;
+}
+
+class _ItinerarioRed extends StatelessWidget {
+  const _ItinerarioRed({required this.pasos});
+
+  final List<PasoNav> pasos;
+
+  @override
+  Widget build(BuildContext context) {
+    if (pasos.isEmpty) {
+      return const Text('No hay paraderos entre esos puntos.');
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var i = 0; i < pasos.length; i++) ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(_icono(pasos[i].instruccion), size: 18, color: colorSigis),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  pasos[i].instruccion,
+                  style: const TextStyle(height: 1.25),
+                ),
+              ),
+            ],
+          ),
+          if (i + 1 < pasos.length) const SizedBox(height: 6),
+        ],
+      ],
+    );
+  }
 }
 
 List<List<double>> _coordenadas(Object? crudas) {

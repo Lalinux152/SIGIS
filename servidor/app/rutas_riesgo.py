@@ -637,7 +637,7 @@ def calcular_opciones(
     if perfil in {"red", "bus", "metro"}:
         return _opcion_red(origen_lng, origen_lat, destino_lng, destino_lat)
     if perfil not in {"auto", "pie"}:
-        return {"ok": False, "paso": "filtro", "detalle": "Perfil inválido. Usá auto, pie o red."}
+        return {"ok": False, "paso": "filtro", "detalle": "Perfil inválido. Usa auto, pie o red."}
     for valor, nombre in (
         (origen_lng, "origen"),
         (destino_lng, "destino"),
@@ -713,7 +713,7 @@ def calcular_opciones(
                 return {
                     "ok": False,
                     "paso": "tabla",
-                    "detalle": "Falta indice_tramo_ventana_rm. Ejecutá el índice histórico de la fase 1.",
+                    "detalle": "Falta indice_tramo_ventana_rm. Ejecuta el índice histórico de la fase 1.",
                 }
             fila_indice = cur.fetchone() or {}
             if not fila_indice.get("n"):

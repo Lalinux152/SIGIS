@@ -967,7 +967,7 @@ class _ConexionPageState extends State<ConexionPage>
         return;
       }
       setState(
-        () => _errorMarcas = 'La consulta tardó demasiado. Acercá el mapa para pintar las cuadras.',
+        () => _errorMarcas = 'La consulta tardó demasiado. Acerca el mapa para pintar las cuadras.',
       );
     } catch (error) {
       if (!mounted || pedido != _pedidoMarcas || epoch != _vistaEpoch) {
@@ -1857,7 +1857,7 @@ class _ConexionPageState extends State<ConexionPage>
       if (!servicio) {
         if (mounted) {
           setState(() {
-            _errorRuta = 'Activá la ubicación del teléfono para salir desde donde estás.';
+            _errorRuta = 'Activa la ubicación del teléfono para salir desde donde estás.';
           });
         }
         return null;

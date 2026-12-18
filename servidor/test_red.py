@@ -40,6 +40,12 @@ def test_la_opcion_entra_en_el_mismo_formato():
     assert cuerpo["perfil"] == "red"
     opcion = cuerpo["opciones"][0]
     assert opcion["rol"] == "red"
+    assert opcion["etiqueta"] == "210 · L1"
+    assert opcion["subtitulo"] == "Con transbordo"
+    texto = " ".join(paso["instruccion"] for paso in opcion["pasos"])
+    assert "bus 210" in texto
+    assert "metro L1" in texto
+    assert "transbordo" in texto.lower()
     assert opcion["tramos"][0]["nivel"] == "red"
     assert len(opcion["tramos"][0]["coordinates"]) >= 2
 

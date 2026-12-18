@@ -25,7 +25,7 @@ void main() {
   });
 
   test('la ruta arma el perfil y los dos puntos', () {
-    const origen = Lugar(nombre: 'Acá', detalle: '', lng: -70.6, lat: -33.45);
+    const origen = Lugar(nombre: 'Aquí', detalle: '', lng: -70.6, lat: -33.45);
     const destino = Lugar(nombre: 'Allá', detalle: '', lng: -70.55, lat: -33.4);
     final uri = uriRuta(
       token: 'pk.test',
@@ -153,7 +153,7 @@ void main() {
   });
 
   test('el geojson de la ruta tiene el trazo y los dos extremos', () {
-    const origen = Lugar(nombre: 'Acá', detalle: '', lng: 1, lat: 2);
+    const origen = Lugar(nombre: 'Aquí', detalle: '', lng: 1, lat: 2);
     const destino = Lugar(nombre: 'Allá', detalle: '', lng: 3, lat: 4);
     const ruta = Ruta(
       distanciaMetros: 10,
@@ -184,7 +184,7 @@ void main() {
       ],
       'pasos': [
         {
-          'instruccion': 'Tomá el bus 210 hacia Maipú y bajá en Centro.',
+          'instruccion': 'Toma el bus 210 hacia Maipú y baja en Centro.',
           'distancia_metros': 800,
           'duracion_segundos': 400,
         },

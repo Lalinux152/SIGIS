@@ -347,6 +347,8 @@ def _respuesta(
 ) -> dict:
     puntos: list[list[float]] = [[origen_lng, origen_lat]]
     pasos: list[dict] = []
+    servicios: list[str] = []
+    modos: list[str] = []
     distancia = 0.0
     duracion = 0.0
     for tramo in tramos:
@@ -357,39 +359,41 @@ def _respuesta(
                 continue
             if rol == "origen":
                 fin = (llegada.lon, llegada.lat)
-                texto = f"Caminá {_metros(metros_tramo)} hasta {llegada.nombre}."
+                texto = f"Camina {_metros(metros_tramo)} hasta {llegada.nombre}."
             else:
                 fin = (destino_lng, destino_lat)
-                texto = f"Caminá {_metros(metros_tramo)} hasta el destino."
+                texto = f"Camina {_metros(metros_tramo)} hasta el destino."
             puntos.append([fin[0], fin[1]])
             distancia += metros_tramo
             segundos = metros_tramo / CAMINA_METROS_POR_SEGUNDO
             duracion += segundos
-            pasos.append(_paso_json(texto, metros_tramo, segundos))
+            pasos.append(_paso_json(texto, metros_tramo, segundos, fin[0], fin[1]))
         elif tipo == "viaje":
             recorrido, orden_sube, orden_baja, parada = tramo[1], tramo[2], tramo[3], tramo[4]
             trazado = _tramo_viaje(red, recorrido, orden_sube, orden_baja)
             metros_tramo = _largo(trazado)
             segundos = ESPERA[recorrido.modo] + metros_tramo / VELOCIDAD[recorrido.modo]
             palabra = {"bus": "bus", "metro": "metro", "tren": "tren"}[recorrido.modo]
-            texto = f"Tomá el {palabra} {recorrido.nombre} hacia {recorrido.hacia} y bajá en {parada.nombre}."
+            texto = f"Toma el {palabra} {recorrido.nombre} hacia {recorrido.hacia} y baja en {parada.nombre}."
             puntos.extend([list(punto) for punto in trazado])
             distancia += metros_tramo
             duracion += segundos
-            pasos.append(_paso_json(texto, metros_tramo, segundos))
+            servicios.append(recorrido.nombre)
+            modos.append(recorrido.modo)
+            pasos.append(_paso_json(texto, metros_tramo, segundos, parada.lon, parada.lat))
         elif tipo == "puente":
             salida, llegada, metros_tramo = tramo[1], tramo[2], tramo[3]
             if salida.id == llegada.id:
                 texto = f"Transbordo en {llegada.nombre}."
                 metros_paso = 40.0
             else:
-                texto = f"Caminá al transbordo en {llegada.nombre}."
+                texto = f"Camina al transbordo en {llegada.nombre}."
                 metros_paso = metros_tramo
                 puntos.append([llegada.lon, llegada.lat])
             segundos = 90 + metros_paso / CAMINA_METROS_POR_SEGUNDO
             distancia += metros_paso
             duracion += segundos
-            pasos.append(_paso_json(texto, metros_paso, segundos))
+            pasos.append(_paso_json(texto, metros_paso, segundos, llegada.lon, llegada.lat))
     puntos.append([destino_lng, destino_lat])
     puntos = _limpiar(puntos)
     if len(puntos) < 2:
@@ -403,6 +407,8 @@ def _respuesta(
         "duracion_segundos": round(duracion),
         "coordenadas": puntos,
         "pasos": pasos,
+        "servicios": servicios,
+        "modos": modos,
         "nota": NOTA,
     }
 
@@ -413,6 +419,8 @@ def envolver_opcion(plan: dict) -> dict:
     if len(coordenadas) < 2:
         return {"ok": False, "paso": "red", "detalle": "El recorrido RED no tiene trazo."}
     nota = plan.get("nota") or plan.get("detalle") or NOTA
+    servicios = [str(item).strip() for item in (plan.get("servicios") or []) if str(item).strip()]
+    modos = [str(item) for item in (plan.get("modos") or [])]
     return {
         "ok": True,
         "paso": "listo",
@@ -422,8 +430,8 @@ def envolver_opcion(plan: dict) -> dict:
         "opciones": [
             {
                 "rol": "red",
-                "etiqueta": "RED",
-                "subtitulo": "Bus y metro",
+                "etiqueta": _etiqueta_red(servicios),
+                "subtitulo": _subtitulo_red(modos, servicios),
                 "detalle": nota,
                 "duracion_segundos": plan.get("duracion_segundos") or 0,
                 "distancia_metros": plan.get("distancia_metros") or 0,
@@ -438,12 +446,43 @@ def envolver_opcion(plan: dict) -> dict:
     }
 
 
-def _paso_json(texto: str, metros_tramo: float, segundos: float) -> dict:
-    return {
+def _etiqueta_red(servicios: list[str]) -> str:
+    if not servicios:
+        return "RED"
+    visibles = servicios[:4]
+    texto = " · ".join(visibles)
+    if len(servicios) > len(visibles):
+        texto += "…"
+    return texto
+
+
+def _subtitulo_red(modos: list[str], servicios: list[str]) -> str:
+    if len(servicios) > 1:
+        return "Con transbordo"
+    if not servicios:
+        return "Bus y metro"
+    return {"bus": "Bus directo", "metro": "Metro directo", "tren": "Tren directo"}.get(
+        modos[0] if modos else "",
+        "Directo",
+    )
+
+
+def _paso_json(
+    texto: str,
+    metros_tramo: float,
+    segundos: float,
+    lon: float | None = None,
+    lat: float | None = None,
+) -> dict:
+    paso = {
         "instruccion": texto,
         "distancia_metros": round(metros_tramo),
         "duracion_segundos": round(segundos),
     }
+    if lon is not None and lat is not None:
+        paso["lng"] = round(lon, 6)
+        paso["lat"] = round(lat, 6)
+    return paso
 
 
 def _acumular(red: Red, recorrido: Recorrido) -> list[float]:

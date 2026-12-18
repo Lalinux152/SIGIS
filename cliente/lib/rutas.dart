@@ -509,8 +509,8 @@ Future<Object?> _consultar(Uri uri, {required bool ruta}) async {
     if (respuesta.statusCode == 401 || respuesta.statusCode == 403) {
       throw FalloLugar(
         ruta
-            ? 'El token de Mapbox no puede calcular rutas. Activá Directions API en el token público.'
-            : 'El token de Mapbox no puede buscar direcciones. Activá Geocoding API en el token público.',
+            ? 'El token de Mapbox no puede calcular rutas. Activa Directions API en el token público.'
+            : 'El token de Mapbox no puede buscar direcciones. Activa Geocoding API en el token público.',
       );
     }
     if (respuesta.statusCode != 200) {
